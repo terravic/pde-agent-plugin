@@ -1,9 +1,9 @@
 {
-  "commit": "928b9df874bdbc29e07b63dd55bccc6fe5c39e39",
-  "dirty": false,
-  "dirty_inputs": [],
-  "on_origin": true,
-  "remote_ref": "origin/main",
-  "stamped_at": "2026-10-15T00:13:00Z",
-  "env_version": "sha256:1b23e3ee0e9a6def329ecff6620d945e1cf31f09b290231ca93383cb9443fb97"
+  "commit": null,
+  "dirty": null,
+  "dirty_inputs": null,
+  "on_origin": null,
+  "remote_ref": null,
+  "stamped_at": "2026-12-02T15:01:26Z",
+  "env_version": "sha256:f43ff78e336ddc43d9e63012ee61fe64b262bd5e0df5c73ac77fd3aeac798fd0"
 }

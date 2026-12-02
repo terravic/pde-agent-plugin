@@ -450,3 +450,50 @@ def test_no_hardcoded_secrets_or_local_paths_in_source_and_bundles() -> None:
             for member in zf.namelist():
                 data = zf.read(member).decode("utf-8", errors="ignore")
                 assert not local_path_re.search(data), f"Local path in {zpath.name}:{member}"
+
+
+def test_pillow_minimum_version_enforced_across_manifests_and_runtime() -> None:
+    """Enforce pillow>=13.0.0 across pyproject.toml, uv.lock, tools/ manifests, and runtime."""
+    import importlib.metadata
+    import tomllib
+    from packaging.requirements import Requirement
+    from packaging.version import Version
+
+    min_pillow = Version("13.0.0")
+
+    # 1. pyproject.toml declares direct pillow>=13.0.0 floor
+    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    deps = [Requirement(d) for d in pyproject["project"]["dependencies"]]
+    pillow_reqs = [r for r in deps if r.name.lower() == "pillow"]
+    assert pillow_reqs, "pyproject.toml must declare an explicit pillow>=13.0.0 floor"
+    assert not pillow_reqs[0].specifier.contains(Version("12.3.0"))
+    assert pillow_reqs[0].specifier.contains(min_pillow)
+
+    # 2. uv.lock resolves pillow >= 13.0.0
+    uv_lock = tomllib.loads((REPO_ROOT / "uv.lock").read_text(encoding="utf-8"))
+    pillow_pkgs = [p for p in uv_lock.get("package", []) if p.get("name") == "pillow"]
+    assert pillow_pkgs, "pillow missing from uv.lock"
+    for pkg in pillow_pkgs:
+        assert Version(pkg["version"]) >= min_pillow, (
+            f"Vulnerable pillow in uv.lock: {pkg['version']}"
+        )
+
+    # 3. tools/requirements.lock, tools/env-manifest.txt, and tools/manifests/*.txt
+    pin_re = re.compile(r"^pillow==([^\s]+)$", re.IGNORECASE | re.MULTILINE)
+    manifest_paths = [
+        REPO_ROOT / "tools" / "requirements.lock",
+        REPO_ROOT / "tools" / "env-manifest.txt",
+        *sorted((REPO_ROOT / "tools" / "manifests").glob("*.txt")),
+    ]
+    assert len(manifest_paths) >= 3, "Expected at least one archived manifest under tools/manifests/"
+    for path in manifest_paths:
+        text = path.read_text(encoding="utf-8")
+        matches = pin_re.findall(text)
+        assert matches, f"Missing pillow entry in {path}"
+        for ver in matches:
+            assert Version(ver) >= min_pillow, f"Vulnerable pillow=={ver} in {path}"
+
+    # 4. Active Python runtime has pillow >= 13.0.0
+    installed = Version(importlib.metadata.version("pillow"))
+    assert installed >= min_pillow, f"Installed pillow {installed} is below {min_pillow}"
+

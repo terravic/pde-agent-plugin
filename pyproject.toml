@@ -21,6 +21,7 @@ dependencies = [
     "mcp>=1.2.0",
     "pydantic>=2.0",
     "rdkit>=2024.3.1",
+    "pillow>=13.0.0",  # CVE remediation floor for transitive rdkit/matplotlib dependency
     "gemmi>=0.7",
     "pubchempy>=1.0.4",
     "biopython>=1.84",
