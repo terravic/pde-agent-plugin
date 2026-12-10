@@ -114,10 +114,20 @@ def test_dashboard_template_has_csp_no_inline_dynamic_onclick_and_delegation() -
     assert "<nav " in dash_tpl
     assert ":focus-visible" in dash_tpl
     assert ".sr-only" in dash_tpl
-    # Dynamic interpolated onclick="${...}" or onclick="...('${escapeHtml(...)')" must not exist
-    assert not re.search(r'onclick="[^"]*\$\{', dash_tpl), (
-        "Dynamic JS string interpolation inside inline onclick attribute detected"
+    # No HTML inline onclick= or oninput= event attributes may exist
+    assert not re.search(r'<[^>]+?\bon(?:click|input)=', dash_tpl, re.IGNORECASE), (
+        "Inline HTML onclick/oninput attribute detected in dashboard template"
     )
+    # Verify residual XSS sinks are escaped
+    assert "<td>${escapeHtml(won)}-${escapeHtml(lost)}</td>" in dash_tpl
+    assert "fill=\"${escapeHtml(String(p[4]))}\"" in dash_tpl
+    assert "${escapeHtml(String(p[3]))}</title>" in dash_tpl
+    # Verify real-time Dark->Light System theme switch checks matchMedia light before env.system_theme
+    light_idx = dash_tpl.index("matchMedia('(prefers-color-scheme: light)')")
+    env_idx = dash_tpl.index("env.system_theme === 'dark'")
+    assert light_idx < env_idx, "resolveSystemTheme must check matchMedia light before build-time env.system_theme"
+    # Verify SSE reconnect clears 'SSE DISCONNECTED' status text
+    assert "txt.textContent = 'LIVE SSE'" in dash_tpl
 
 
 # ---------------------------------------------------------------------------
@@ -355,6 +365,57 @@ def test_mcp_fallback_jsonrpc_validates_tool_arguments() -> None:
     )
     assert r4 is not None and r4["error"]["code"] == -32602
 
+    # 5. Required argument passed as JSON null -> -32602 (S-008)
+    r5 = srv.handle_jsonrpc_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {"name": "pkde_exec", "arguments": {"command": None}},
+        }
+    )
+    assert r5 is not None and r5["error"]["code"] == -32602
+
+    # 6. Non-nullable optional argument passed as JSON null -> -32602
+    r6 = srv.handle_jsonrpc_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {"name": "pkde_bootstrap_session", "arguments": {"prompt": "hi", "port": None}},
+        }
+    )
+    assert r6 is not None and r6["error"]["code"] == -32602
+
+    # 7. Non-dict JSON-RPC message and non-dict params do not crash server
+    r7 = srv.handle_jsonrpc_message(["bad"])
+    assert r7 is not None and r7["error"]["code"] == -32600
+    r8 = srv.handle_jsonrpc_message({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": ["bad"]})
+    assert r8 is not None and r8["error"]["code"] == -32602
+    r9 = srv.handle_jsonrpc_message({"jsonrpc": "2.0", "id": 9, "method": 123})
+    assert r9 is not None and r9["error"]["code"] == -32600
+
+    # 8. tools/list preserves ToolAnnotations in stdlib fallback
+    r_list = srv.handle_jsonrpc_message({"jsonrpc": "2.0", "id": 10, "method": "tools/list"})
+    assert r_list is not None
+    listed = r_list["result"]["tools"]
+    assert len(listed) == 8
+    for tool_def in listed:
+        assert isinstance(tool_def.get("annotations"), dict)
+        for hint in ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"):
+            assert isinstance(tool_def["annotations"].get(hint), bool)
+
+    # 9. Stdio run() emits JSON-RPC -32700 parse error on malformed JSON line
+    import io
+    from unittest.mock import patch
+
+    fake_in = io.StringIO("{not-json\n")
+    fake_out = io.StringIO()
+    with patch.object(sys, "stdin", fake_in), patch.object(sys, "stdout", fake_out):
+        srv.run()
+    err_payload = json.loads(fake_out.getvalue().strip())
+    assert err_payload["error"]["code"] == -32700
+
 
 # ---------------------------------------------------------------------------
 # 6. WCAG 2.2 AA Contrast Verification & Legal Templates
@@ -372,9 +433,19 @@ def test_wcag_aa_contrast_ratios_for_light_and_dark_themes() -> None:
 
     assert "--text-secondary: #575653;" in dash_tpl
     assert "--status-warning: #B45309;" in dash_tpl
+    assert "--status-critical: #F87171;" in dash_tpl
+    assert "--status-critical: #B91C1C;" in dash_tpl
     assert "#1B5E8A" in base_tpl
     assert "#595959" in base_tpl
     assert "#CBD5E1" in base_tpl
+
+    def _blend_hex(fg_hex: str, bg_hex: str, alpha: float) -> str:
+        fr, fg_, fb = _hex_to_rgb(fg_hex)
+        br, bg_, bb = _hex_to_rgb(bg_hex)
+        r = round((fr * alpha + br * (1.0 - alpha)) * 255)
+        g = round((fg_ * alpha + bg_ * (1.0 - alpha)) * 255)
+        b = round((fb * alpha + bb * (1.0 - alpha)) * 255)
+        return f"#{r:02X}{g:02X}{b:02X}"
 
     # Verify mathematical WCAG 2.2 AA contrast ratios (>= 4.5:1 for normal text)
     text_pairs = [
@@ -382,9 +453,22 @@ def test_wcag_aa_contrast_ratios_for_light_and_dark_themes() -> None:
         ("Light secondary on canvas", "#575653", "#FAFAF9"),
         ("Light secondary on card", "#575653", "#FFFFFF"),
         ("Light warning on card", "#B45309", "#FFFFFF"),
+        ("Light critical on pill/card", "#B91C1C", _blend_hex("#DC2626", "#FFFFFF", 0.08)),
+        ("Light critical on pill/canvas", "#B91C1C", _blend_hex("#DC2626", "#FAFAF9", 0.08)),
         ("Dark primary on canvas", "#ECE8E2", "#0D0E11"),
         ("Dark secondary on canvas", "#9A9895", "#0D0E11"),
         ("Dark secondary on card", "#9A9895", "#16171D"),
+        ("Dark critical on pill/card", "#F87171", _blend_hex("#EF4444", "#16171D", 0.12)),
+        ("Dark SVG node teal", "#2DD4BF", "#16171D"),
+        ("Dark SVG node indigo", "#93C5FD", "#16171D"),
+        ("Dark SVG node emerald", "#34D399", "#16171D"),
+        ("Dark SVG node amber", "#FBBF24", "#16171D"),
+        ("Dark SVG node rose", "#FDA4AF", "#16171D"),
+        ("Light SVG node teal", "#0F766E", "#FFFFFF"),
+        ("Light SVG node indigo", "#4338CA", "#FFFFFF"),
+        ("Light SVG node emerald", "#047857", "#FFFFFF"),
+        ("Light SVG node amber", "#B45309", "#FFFFFF"),
+        ("Light SVG node rose", "#BE123C", "#FFFFFF"),
         ("Base link on white", "#1B5E8A", "#FFFFFF"),
         ("Base footer on white", "#595959", "#FFFFFF"),
         ("Base sidebar header on slate", "#CBD5E1", "#1E293B"),
@@ -413,8 +497,10 @@ def test_legal_draft_templates_exist_and_carry_disclaimer() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_no_hardcoded_secrets_or_local_paths_in_source_and_bundles() -> None:
-    """Tracked source code and compiled zip bundles must contain no secrets or machine-specific paths."""
+def test_no_hardcoded_secrets_or_local_paths_in_source_and_bundles(tmp_path: Path) -> None:
+    """Tracked source code and packaged zip bundles must contain no secrets or machine-specific paths."""
+    from pkde_plugin.sync_skills_to_registry import package_all_skills_to_dir
+
     secret_patterns = [
         re.compile(r"sk-[A-Za-z0-9]{20,}"),
         re.compile(r"AIza[0-9A-Za-z_-]{35}"),
@@ -422,28 +508,54 @@ def test_no_hardcoded_secrets_or_local_paths_in_source_and_bundles() -> None:
         re.compile(r"AKIA[0-9A-Z]{16}"),
         re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
     ]
-    local_path_re = re.compile(r"(?:/Users/[a-zA-Z0-9._-]+/|/usr/local/google/home/[a-zA-Z0-9._-]+/|C:\\\\Users\\\\[a-zA-Z0-9._-]+\\\\)")
+    local_path_re = re.compile(
+        r"(?:/Users/[a-zA-Z0-9._-]+/|/home/[a-zA-Z0-9._-]+/|C:\\Users\\[a-zA-Z0-9._-]+\\)"
+    )
 
-    scan_dirs = [
+    # Self-check the local path regex covers macOS, Linux, and Windows home paths
+    assert local_path_re.search("/" + "Users" + "/alice/repo")
+    assert local_path_re.search("/" + "home" + "/alice/repo")
+    assert local_path_re.search("C:" + "\\" + "Users" + "\\" + "alice" + "\\" + "repo")
+
+    scan_roots = [
         REPO_ROOT / "pkde_plugin",
         REPO_ROOT / "tools" / "pkde",
         REPO_ROOT / "skills",
         REPO_ROOT / "templates",
         REPO_ROOT / "scripts",
+        REPO_ROOT / "tests",
+        REPO_ROOT / "bin",
+        REPO_ROOT / ".pkde-workspace",
     ]
-    for base in scan_dirs:
+    scan_files = [
+        REPO_ROOT / "README.md",
+        REPO_ROOT / "SKILL.md",
+        REPO_ROOT / "DESIGN.md",
+        REPO_ROOT / "SECURITY_AUDIT.md",
+    ]
+    text_exts = {".py", ".md", ".html", ".json", ".yaml", ".yml", ".sh", ""}
+    for base in scan_roots:
+        if not base.exists():
+            continue
         for path in base.rglob("*"):
             if not path.is_file() or "__pycache__" in path.parts:
                 continue
-            if path.suffix not in {".py", ".md", ".html", ".json", ".yaml", ".yml", ".sh"}:
+            if path.suffix not in text_exts:
                 continue
-            text = path.read_text(encoding="utf-8", errors="ignore")
-            for pat in secret_patterns:
-                assert not pat.search(text), f"Potential secret pattern {pat.pattern} in {path}"
-            assert not local_path_re.search(text), f"Local absolute machine path found in {path}"
+            scan_files.append(path)
 
-    # Verify compiled zip bundles are present and clean of local paths
-    zips = sorted((REPO_ROOT / "dist" / "skill-bundles").glob("*.zip"))
+    for path in scan_files:
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        for pat in secret_patterns:
+            assert not pat.search(text), f"Potential secret pattern {pat.pattern} in {path}"
+        assert not local_path_re.search(text), f"Local absolute machine path found in {path}"
+
+    # Package skills into tmp_path so fresh clones pass without pre-built gitignored dist/
+    out_bundles = tmp_path / "skill-bundles"
+    package_all_skills_to_dir(REPO_ROOT / "skills", out_bundles)
+    zips = sorted(out_bundles.glob("*.zip"))
     assert len(zips) == 43
     for zpath in zips:
         with zipfile.ZipFile(zpath, "r") as zf:

@@ -534,17 +534,17 @@ def analyze_cmd(
         )
 
     artifact = provenance.read_json(artifact_path, "PubMed SQL warehouse search artifact")
-    if artifact.get("schema") != "pkde.pubmed-bq.v1":
-        raise SchemaError(
-            f"unexpected schema in {artifact_path.name}",
-            detail=f"expected pkde.pubmed-bq.v1, got {artifact.get('schema')!r}",
-        )
-    if not isinstance(artifact, dict) or "results" not in artifact:
+    if not isinstance(artifact, dict) or not isinstance(artifact.get("results"), list):
         raise SchemaError(
             "PubMed SQL warehouse search artifact has no results array",
             detail=(
                 f"keys: {list(artifact.keys()) if isinstance(artifact, dict) else type(artifact).__name__}"
             ),
+        )
+    if artifact.get("schema") != "pkde.pubmed-bq.v1":
+        raise SchemaError(
+            f"unexpected schema in {artifact_path.name}",
+            detail=f"expected pkde.pubmed-bq.v1, got {artifact.get('schema')!r}",
         )
 
     results = artifact["results"]

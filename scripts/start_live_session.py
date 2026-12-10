@@ -80,6 +80,10 @@ def main() -> int:
         help="Build the initial dashboard without starting the background HTTP/SSE server.",
     )
     args = parser.parse_args()
+    if args.stage is not None and not (0 <= args.stage <= 4):
+        parser.error("--stage must be between 0 and 4")
+    if not (1 <= args.port <= 65535):
+        parser.error("--port must be between 1 and 65535")
 
     res = pkde_bootstrap_session(
         prompt=args.prompt,

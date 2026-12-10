@@ -7,7 +7,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"syscall"
 )
 
 // ArtifactType is a recognized artifact type for ID allocation.
@@ -70,21 +69,13 @@ func lockFile(runDir string) string {
 }
 
 // incrementCounter atomically reads and increments the integer counter at
-// counterPath, serialized by flock on the run lockfile.
+// counterPath, serialized by a platform file lock on the run lockfile.
 func incrementCounter(runDir, counterPath string) (int, error) {
-	// Open (or create) the lockfile.
-	lf, err := os.OpenFile(lockFile(runDir), os.O_CREATE|os.O_RDWR, 0o644)
+	release, err := acquireRunLock(lockFile(runDir))
 	if err != nil {
-		return 0, fmt.Errorf("opening lockfile: %w", err)
+		return 0, err
 	}
-	defer lf.Close()
-
-	// Acquire an exclusive filesystem lock. This blocks until the lock is
-	// available, ensuring serialization across separate OS processes.
-	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX); err != nil {
-		return 0, fmt.Errorf("acquiring lock: %w", err)
-	}
-	defer syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+	defer release()
 
 	// Read the current counter value.
 	next := 1

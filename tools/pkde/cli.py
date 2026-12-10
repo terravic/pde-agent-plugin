@@ -109,10 +109,24 @@ from .common import AppState, PkDEGroup, enforce_phase_two
 from .core import provenance
 from .core.context import init_project
 from .core.env import CLI_VERSION
+from .core.errors import ArtifactError, PkDEError
+from .core.paths import is_safe_to_open
 from .core.toolchain import check_integrity
 
 
-@click.group(cls=PkDEGroup, context_settings={"help_option_names": ["-h", "--help"]})
+class _RootPkDEGroup(PkDEGroup):
+    """Root CLI group that loads extension commands lazily once --project is known."""
+
+    def list_commands(self, ctx: click.Context) -> list[str]:
+        try:
+            load_extension_commands(self, project_dir=ctx.params.get("project_override"))
+        except PkDEError as exc:
+            click.echo(exc.render(), err=True)
+            sys.exit(exc.exit_code)
+        return super().list_commands(ctx)
+
+
+@click.group(cls=_RootPkDEGroup, context_settings={"help_option_names": ["-h", "--help"]})
 @click.version_option(CLI_VERSION, prog_name="pkde")
 @click.option(
     "--project",
@@ -129,10 +143,15 @@ def cli(ctx: click.Context, project_override: str | None) -> None:
     working directory.
     """
     ctx.obj = AppState(project_override=project_override)
+    load_extension_commands(cli, project_dir=project_override)
 
     # One-time dirty-source warning (#127). Suppressible for legitimate
     # development via PKDE_NO_DIRTY_WARNING=1.
-    if not os.environ.get("PKDE_NO_DIRTY_WARNING"):
+    if os.environ.get("PKDE_NO_DIRTY_WARNING", "").strip().lower() not in (
+        "1",
+        "true",
+        "yes",
+    ):
         tc = check_integrity()
         if tc.modified:
             n = len(tc.modified_files)
@@ -444,13 +463,17 @@ cli.add_command(triage)
 cli.add_command(tools_group)
 
 
-def load_extension_commands(group: click.Group, extra_dirs: list[ Any] | None = None) -> list[str]:
+def load_extension_commands(
+    group: click.Group,
+    extra_dirs: list[Any] | None = None,
+    project_dir: Any = None,
+) -> list[str]:
     """Discover and register user extension Click commands before phase-2 guard.
 
     Searches:
       1. Any directories passed in `extra_dirs`
       2. `$PKDE_EXTENSIONS_DIR/commands/*.py` (or `$PKDE_EXTENSIONS_DIR/*.py`)
-      3. `$PKDE_PROJECT/.pkde/extensions/commands/*.py`
+      3. `<project_dir or $PKDE_PROJECT>/.pkde/extensions/commands/*.py`
       4. `<repo_root>/extensions/commands/*.py`
     """
     import importlib.util
@@ -461,17 +484,23 @@ def load_extension_commands(group: click.Group, extra_dirs: list[ Any] | None = 
         for d in extra_dirs:
             candidate_dirs.append(Path(d))
 
-    ext_env = os.environ.get("PKDE_EXTENSIONS_DIR")
+    ext_env = (os.environ.get("PKDE_EXTENSIONS_DIR") or "").strip()
     if ext_env:
-        ext_path = Path(ext_env).expanduser().resolve()
+        ext_raw = Path(ext_env).expanduser()
+        if not ext_raw.is_dir() or not is_safe_to_open(ext_raw):
+            raise ArtifactError(
+                f"PKDE_EXTENSIONS_DIR is not a valid directory: {ext_raw}",
+                remedy="set PKDE_EXTENSIONS_DIR to an existing non-symlink directory or unset it",
+            )
+        ext_path = ext_raw.resolve()
         if (ext_path / "commands").is_dir():
             candidate_dirs.append(ext_path / "commands")
-        elif ext_path.is_dir():
+        else:
             candidate_dirs.append(ext_path)
 
-    proj_env = os.environ.get("PKDE_PROJECT")
-    if proj_env:
-        proj_cmd_dir = Path(proj_env).expanduser().resolve() / ".pkde" / "extensions" / "commands"
+    effective_proj = project_dir or (os.environ.get("PKDE_PROJECT") or "").strip() or None
+    if effective_proj:
+        proj_cmd_dir = Path(effective_proj).expanduser().resolve() / ".pkde" / "extensions" / "commands"
         if proj_cmd_dir.is_dir():
             candidate_dirs.append(proj_cmd_dir)
 
@@ -486,16 +515,27 @@ def load_extension_commands(group: click.Group, extra_dirs: list[ Any] | None = 
         for py_file in sorted(cmd_dir.glob("*.py")):
             if py_file.name.startswith("_"):
                 continue
+            if not is_safe_to_open(py_file):
+                raise ArtifactError(
+                    f"refusing to load symlinked extension command: {py_file}",
+                    detail="symlink exploitation guard",
+                )
             stem = py_file.stem
             mod_name = f"pkde_ext_cmd_{stem}"
             try:
                 spec = importlib.util.spec_from_file_location(mod_name, py_file)
                 if spec is None or spec.loader is None:
-                    continue
+                    raise ArtifactError(f"could not create import spec for extension {py_file}")
                 mod = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(mod)
-            except Exception:
-                continue
+            except ArtifactError:
+                raise
+            except Exception as exc:
+                raise ArtifactError(
+                    f"failed to load extension command from {py_file.name}",
+                    detail=f"{type(exc).__name__}: {exc}",
+                    remedy="fix the extension module or remove it from the extensions directory",
+                ) from exc
 
             cmd_obj = getattr(mod, "command", None) or getattr(mod, stem, None)
             if isinstance(cmd_obj, click.Command):
@@ -508,8 +548,6 @@ def load_extension_commands(group: click.Group, extra_dirs: list[ Any] | None = 
         enforce_phase_two(group)
     return loaded
 
-
-load_extension_commands(cli)
 
 # Must follow every add_command: the walk guards what is registered at
 # the time it runs, so a command added after this line would be missed.

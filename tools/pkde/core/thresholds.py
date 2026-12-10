@@ -1237,6 +1237,12 @@ def load(
     if project_root is not None:
         program = _load_program_file(project_root)
         section = program.get(name)
+        if name in program and section is not None and not isinstance(section, dict):
+            raise ThresholdError(
+                f"threshold section {name!r} in {project_root / '.pkde' / 'thresholds.yaml'} "
+                f"must be a mapping, got {type(section).__name__}",
+                remedy="define threshold overrides as a YAML key/value mapping under the set name",
+            )
         if isinstance(section, dict):
             for key, value in section.items():
                 if key not in values:

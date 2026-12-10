@@ -146,14 +146,14 @@ def _sanitize_dashboard_html(rendered_html: str) -> str:
         if not src_m:
             return match.group(0)
         raw_url = html_mod.unescape(src_m.group(1) or src_m.group(2) or src_m.group(3) or "").strip()
-        lower = raw_url.lower()
-        if lower.startswith(("http://", "https://", "//")):
+        normalized = re.sub(r"[\x00-\x20]+", "", raw_url).lower()
+        if normalized.startswith(("http://", "https://", "//")):
             return (
                 f'<span class="status-alert warning" '
                 f'title="External image blocked: {html_mod.escape(raw_url, quote=True)}">'
                 f'[EXTERNAL IMAGE BLOCKED]</span>'
             )
-        if lower.startswith(_DASHBOARD_DANGEROUS_SCHEMES):
+        if normalized.startswith(_DASHBOARD_DANGEROUS_SCHEMES):
             return '<span class="status-alert warning">[DATA URI IMAGE BLOCKED]</span>'
         return match.group(0)
 
@@ -184,7 +184,8 @@ from ..common import (
 from ..core import controlstore, provenance
 from ..core.context import ARTIFACT_DIRS, init_project, normalize_artifact_class
 from ..core.controlstore import normalize_deliverables
-from ..core.env import CLI_VERSION
+from ..core.env import CLI_VERSION, env_version as _resolve_env_version
+from ..core.errors import ProjectRootError, UsageError
 from ..core.paths import confine_path, is_safe_to_open
 from .validate import (
     _CLAIMED_VALUE_RE,
@@ -290,7 +291,7 @@ TOOL_TO_ROLE_FALLBACK: dict[str, str] = {
     "pubchem": "medicinal-chemist",
     "docking": "computational-chemist",
     "screen": "computational-chemist",
-    "structure_screen": "computational-chemist",
+    "structure-screen": "computational-chemist",
     "admet": "admet-dmpk-scientist",
     "pk": "admet-dmpk-scientist",
     "assay": "experimental-biologist",
@@ -434,9 +435,9 @@ def _normalize_skill_ref(skill_ref: Any, role_name: str) -> str | None:
     return raw.strip("'\"}") or None
 
 
-def _load_roles_catalog() -> dict[str, dict[str, Any]]:
+def _load_roles_catalog(templates_dir: Path | None = None) -> dict[str, dict[str, Any]]:
     """Parse templates/<role>/agent.yaml for all 22 PkDE roles."""
-    templates_dir = _repo_root() / "templates"
+    templates_dir = templates_dir or (_repo_root() / "templates")
     catalog: dict[str, dict[str, Any]] = {}
     if not templates_dir.is_dir():
         return catalog
@@ -458,21 +459,6 @@ def _load_roles_catalog() -> dict[str, dict[str, Any]]:
             norm = _normalize_skill_ref(sr, role_name)
             if norm and norm not in skills:
                 skills.append(norm)
-        if role_name in ("science-program-lead", "research-operations-controller"):
-            for extra in ("pharmakon-discovery-engine", "pkde-dashboard"):
-                if extra not in skills:
-                    skills.insert(0, extra)
-            if role_name == "science-program-lead" and "stage1-gate-evaluation" not in skills:
-                skills.append("stage1-gate-evaluation")
-            if role_name == "research-operations-controller" and "site-generation" not in skills:
-                skills.append("site-generation")
-        elif role_name == "project-curator":
-            if "pkde-dashboard" not in skills:
-                skills.append("pkde-dashboard")
-        elif role_name == "bootstrapper":
-            for extra in ("pharmakon-discovery-engine", "artifact-conventions"):
-                if extra not in skills:
-                    skills.append(extra)
 
         catalog[role_name] = {
             "role": role_name,
@@ -1061,12 +1047,7 @@ def _collect_environment_readiness(project_root: Path) -> dict[str, Any]:
     import shutil as _shutil
 
     repo = _repo_root()
-    env_ver_path = repo / "tools" / "ENV_VERSION"
-    env_version = (
-        env_ver_path.read_text(encoding="utf-8").strip()
-        if env_ver_path.is_file()
-        else "unknown"
-    )
+    env_version = _resolve_env_version()
 
     binaries: list[dict[str, Any]] = []
     for bname, desc in (
@@ -2246,14 +2227,26 @@ def collect_dashboard_bundle(project_root: Path | str) -> dict[str, Any]:
 def _safe_write_html(target_path: Path, rendered: str) -> None:
     """Atomically write HTML when possible, falling back to direct write in sandboxes.
 
-    Always cleans up temporary `.tmp.html` files so restricted filesystems
-    that block ``os.replace`` never crash the build or strand temp files.
+    Uses a per-process hidden prefix so concurrent builds cannot delete each
+    other's in-flight temp files, and refuses to write through symlinks.
     """
     target_path.parent.mkdir(parents=True, exist_ok=True)
+    if not is_safe_to_open(target_path):
+        raise OSError(f"Refusing to write HTML through symlink: {target_path}")
+
+    # Clean up legacy `tmp*.tmp.html` files (no longer created by this writer)
+    # and genuinely stale per-process temp files older than 60 seconds.
+    now = time.time()
     try:
         for stale_tmp in target_path.parent.glob("tmp*.tmp.html"):
             try:
                 stale_tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+        for old_tmp in target_path.parent.glob(".pkde-dash-*.tmp.html"):
+            try:
+                if now - old_tmp.stat().st_mtime > 60.0:
+                    old_tmp.unlink(missing_ok=True)
             except OSError:
                 pass
     except OSError:
@@ -2265,13 +2258,20 @@ def _safe_write_html(target_path: Path, rendered: str) -> None:
             "w",
             encoding="utf-8",
             dir=str(target_path.parent),
+            prefix=f".pkde-dash-{os.getpid()}-",
             delete=False,
             suffix=".tmp.html",
         ) as tmp:
             tmp.write(rendered)
             tmp_path = Path(tmp.name)
+        try:
+            os.chmod(tmp_path, 0o644)
+        except OSError:
+            pass
         os.replace(tmp_path, target_path)
     except OSError:
+        if not is_safe_to_open(target_path):
+            raise OSError(f"Refusing to write HTML through symlink: {target_path}")
         target_path.write_text(rendered, encoding="utf-8")
     finally:
         if tmp_path is not None:
@@ -2412,32 +2412,69 @@ _DASHBOARD_HTTP_CSP = (
 )
 
 
+def _resolve_dashboard_port(port: int | None) -> int:
+    """Resolve and validate a dashboard TCP port without falsy-0 override."""
+    if port is not None:
+        if isinstance(port, bool) or not isinstance(port, int) or not (0 <= port <= 65535):
+            raise UsageError(
+                f"invalid dashboard port: {port!r}",
+                remedy="pass an integer port between 0 and 65535",
+            )
+        return port
+    raw = (os.environ.get("PKDE_DASHBOARD_PORT") or "").strip()
+    if not raw:
+        return 8765
+    try:
+        parsed = int(raw)
+    except ValueError as exc:
+        raise UsageError(
+            f"invalid PKDE_DASHBOARD_PORT={raw!r}",
+            remedy="set PKDE_DASHBOARD_PORT to an integer between 1 and 65535",
+        ) from exc
+    if not (0 <= parsed <= 65535):
+        raise UsageError(
+            f"PKDE_DASHBOARD_PORT out of range: {parsed}",
+            remedy="set PKDE_DASHBOARD_PORT to an integer between 1 and 65535",
+        )
+    return parsed
+
+
 def _is_same_origin(origin_header: str, host_header: str | None) -> bool:
-    """Return True if an HTTP Origin header matches the serving host or loopback."""
+    """Return True if an HTTP Origin header matches an allowed serving host or loopback."""
     try:
         parsed_origin = urlparse(origin_header)
+        if parsed_origin.scheme not in ("http", "https"):
+            return False
+        origin_host = (parsed_origin.hostname or "").lower()
+        if not origin_host:
+            return False
+        origin_port = parsed_origin.port or (443 if parsed_origin.scheme == "https" else 80)
     except ValueError:
         return False
-    if parsed_origin.scheme not in ("http", "https"):
-        return False
-    origin_host = (parsed_origin.hostname or "").lower()
-    if not origin_host:
-        return False
-    origin_port = parsed_origin.port or (443 if parsed_origin.scheme == "https" else 80)
+
+    loopback = {"127.0.0.1", "localhost", "::1"}
+    configured_host = _default_dashboard_host().lower()
+    allowed_origins = loopback | (
+        {configured_host} if configured_host not in ("", "0.0.0.0", "::") else set()
+    )
+    allowed_req_hosts = allowed_origins | {"0.0.0.0", "::"}
 
     if host_header:
-        parsed_host = urlparse(f"http://{host_header}")
-        req_host = (parsed_host.hostname or "").lower()
-        req_port = parsed_host.port or 80
+        try:
+            parsed_host = urlparse(f"http://{host_header}")
+            req_host = (parsed_host.hostname or "").lower()
+            req_port = parsed_host.port or 80
+        except ValueError:
+            return False
+        if not req_host or req_host not in allowed_req_hosts:
+            return False
         if origin_port != req_port:
             return False
-        if origin_host == req_host:
-            return True
-        loopback = {"127.0.0.1", "localhost", "::1"}
-        if origin_host in loopback and req_host in (loopback | {"0.0.0.0"}):
-            return True
-        return False
-    return origin_host in {"127.0.0.1", "localhost", "::1"}
+        return origin_host in allowed_origins and (
+            origin_host == req_host
+            or (origin_host in loopback and req_host in (loopback | {"0.0.0.0", "::"}))
+        )
+    return origin_host in loopback
 
 
 def _is_pkde_dashboard_pid(pid: int) -> bool:
@@ -2445,27 +2482,57 @@ def _is_pkde_dashboard_pid(pid: int) -> bool:
     if pid <= 1:
         return False
     cmdline_text = ""
-    proc_cmdline = Path(f"/proc/{pid}/cmdline")
-    if proc_cmdline.is_file():
-        try:
-            raw = proc_cmdline.read_bytes()
-            cmdline_text = " ".join(part.decode("utf-8", errors="ignore") for part in raw.split(b"\x00") if part)
-        except OSError:
+    if os.name == "nt":
+        for cmd in (
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                f"(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CommandLine",
+            ],
+            ["wmic", "process", "where", f"ProcessId={pid}", "get", "CommandLine"],
+        ):
+            try:
+                res = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    timeout=2.0,
+                    check=False,
+                )
+                if res.returncode == 0 and res.stdout.strip():
+                    cmdline_text = res.stdout.strip()
+                    break
+            except Exception:
+                continue
+        if not cmdline_text:
             return False
     else:
-        try:
-            res = subprocess.run(
-                ["ps", "-p", str(pid), "-o", "args="],
-                capture_output=True,
-                text=True,
-                timeout=1.5,
-                check=False,
-            )
-            if res.returncode != 0:
+        proc_cmdline = Path(f"/proc/{pid}/cmdline")
+        if proc_cmdline.is_file():
+            try:
+                raw = proc_cmdline.read_bytes()
+                cmdline_text = " ".join(
+                    part.decode("utf-8", errors="ignore") for part in raw.split(b"\x00") if part
+                )
+            except OSError:
                 return False
-            cmdline_text = res.stdout.strip()
-        except Exception:
-            return False
+        else:
+            try:
+                res = subprocess.run(
+                    ["ps", "-p", str(pid), "-o", "args="],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    timeout=1.5,
+                    check=False,
+                )
+                if res.returncode != 0:
+                    return False
+                cmdline_text = res.stdout.strip()
+            except Exception:
+                return False
     return "pkde.cli" in cmdline_text and "dashboard" in cmdline_text and "serve" in cmdline_text
 
 
@@ -2477,6 +2544,8 @@ def resolve_live_project_root(initial_root: Path) -> Path:
         if ptr.is_file():
             try:
                 data = json.loads(ptr.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    return initial_root
                 raw_ptr = str(data.get("project_root", "")).strip()
                 if raw_ptr:
                     cand_path = Path(raw_ptr).expanduser()
@@ -2610,8 +2679,16 @@ def create_dashboard_http_handler(project_root: Path) -> type[BaseHTTPRequestHan
                     if parsed.query == "once=1":
                         return
                     tick_count = 0
-                    while True:
+                    while (
+                        not getattr(self.server, "_pkde_stopping", False)
+                        and not getattr(self.server, "_BaseServer__shutdown_request", False)
+                    ):
                         time.sleep(0.5)
+                        if (
+                            getattr(self.server, "_pkde_stopping", False)
+                            or getattr(self.server, "_BaseServer__shutdown_request", False)
+                        ):
+                            break
                         tick_count += 1
                         root = resolve_live_project_root(initial_root)
                         cur_sig = _compute_workspace_Quick_signature(root)
@@ -2680,7 +2757,7 @@ def get_dashboard_server_status(
     """Return current status of the background live dashboard server."""
     repo = _repo_root()
     root = Path(project_root or repo / ".pkde-workspace").expanduser().resolve()
-    resolved_port = int(port or os.environ.get("PKDE_DASHBOARD_PORT", "8765"))
+    resolved_port = _resolve_dashboard_port(port)
     resolved_host = (host or _default_dashboard_host()).strip() or "127.0.0.1"
     saved: dict[str, Any] = {}
     for sp in _server_state_paths(root):
@@ -2692,8 +2769,9 @@ def get_dashboard_server_status(
                     break
             except Exception:
                 pass
-    if port is None and saved.get("port"):
-        resolved_port = int(saved["port"])
+    saved_port = saved.get("port")
+    if port is None and isinstance(saved_port, int) and not isinstance(saved_port, bool):
+        resolved_port = saved_port
     if host is None and saved.get("host"):
         resolved_host = str(saved["host"])
     listening = _is_port_listening(resolved_port, resolved_host)
@@ -2722,7 +2800,7 @@ def ensure_dashboard_server(
 ) -> dict[str, Any]:
     """Ensure the live HTTP/SSE dashboard server is running in the background on `host:port`."""
     root = Path(project_root).expanduser().resolve()
-    resolved_port = int(port or os.environ.get("PKDE_DASHBOARD_PORT", "8765"))
+    resolved_port = _resolve_dashboard_port(port)
     resolved_host = (host or _default_dashboard_host()).strip() or "127.0.0.1"
     record_active_project(root)
 
@@ -2751,6 +2829,15 @@ def ensure_dashboard_server(
         "--port",
         str(resolved_port),
     ]
+    popen_kwargs: dict[str, Any] = {}
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = getattr(
+            subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+        ) | getattr(subprocess, "DETACHED_PROCESS", 0)
+    else:
+        popen_kwargs["start_new_session"] = True
+        popen_kwargs["close_fds"] = True
+
     proc = subprocess.Popen(
         cmd,
         cwd=str(root if root.is_dir() else repo),
@@ -2758,8 +2845,7 @@ def ensure_dashboard_server(
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
-        start_new_session=True,
-        close_fds=True,
+        **popen_kwargs,
     )
 
     deadline = time.monotonic() + 2.5
@@ -2850,7 +2936,11 @@ def log_agent_message(
         init_project(root)
     actual_sender = str(sender or from_agent or "science-program-lead")
     actual_recipient = str(recipient or to_agent or "research-operations-controller")
-    payload_detail = dict(detail or {})
+    payload_detail = (
+        dict(detail)
+        if isinstance(detail, dict)
+        else ({"value": detail} if detail is not None else {})
+    )
     payload_detail["recipient"] = actual_recipient
     payload_detail["summary"] = summary
     if work_order_id:
@@ -3044,6 +3134,16 @@ def build_cmd(
     emit.flush()
 
 
+def _resolve_dashboard_root(state: AppState) -> Path:
+    """Resolve dashboard project root; fail closed on explicit invalid --project/$PKDE_PROJECT."""
+    if state.project_override is not None or os.environ.get("PKDE_PROJECT"):
+        return state.project().root
+    try:
+        return state.project().root
+    except ProjectRootError:
+        return (_repo_root() / ".pkde-workspace").resolve()
+
+
 @dashboard.command("start")
 @click.option(
     "--prompt",
@@ -3092,10 +3192,7 @@ def start_cmd(
 ) -> None:
     """Bootstrap prompt metadata, build `dashboard.html`, and start the background live server (`127.0.0.1:8765`)."""
     emit = emitter(as_json, quiet)
-    try:
-        root = state.project().root
-    except Exception:
-        root = (_repo_root() / ".pkde-workspace").resolve()
+    root = _resolve_dashboard_root(state)
 
     res = bootstrap_prompt_session(
         project_root=root,
@@ -3131,10 +3228,7 @@ def stop_cmd(
 ) -> None:
     """Stop the background live dashboard server."""
     emit = emitter(as_json, quiet)
-    try:
-        root = state.project().root
-    except Exception:
-        root = (_repo_root() / ".pkde-workspace").resolve()
+    root = _resolve_dashboard_root(state)
     res = stop_dashboard_server(root, port=port)
     emit.data("stopped", res["stopped"])
     emit.data("pid", res["pid"])
@@ -3157,10 +3251,7 @@ def status_cmd(
 ) -> None:
     """Check whether the background live dashboard server is running."""
     emit = emitter(as_json, quiet)
-    try:
-        root = state.project().root
-    except Exception:
-        root = (_repo_root() / ".pkde-workspace").resolve()
+    root = _resolve_dashboard_root(state)
     res = get_dashboard_server_status(root, host=host, port=port)
     for k, v in res.items():
         emit.data(k, v)
@@ -3192,7 +3283,10 @@ def message_cmd(
     parsed_detail: dict[str, Any] | None = None
     if detail:
         try:
-            parsed_detail = json.loads(detail)
+            loaded_detail = json.loads(detail)
+            parsed_detail = (
+                loaded_detail if isinstance(loaded_detail, dict) else {"value": loaded_detail}
+            )
         except Exception:
             parsed_detail = {"raw": detail}
     ev = log_agent_message(
@@ -3225,19 +3319,23 @@ def message_cmd(
 def serve_cmd(state: AppState, host: str | None, port: int) -> None:
     """Start the live PkDE Interactive Dashboard HTTP/SSE server."""
     resolved_host = (host or _default_dashboard_host()).strip() or "127.0.0.1"
+    resolved_port = _resolve_dashboard_port(port)
     project = state.project()
     record_active_project(project.root)
     dash_path, _ = build_dashboard_html(project.root, standalone_mode=False)
     handler_cls = create_dashboard_http_handler(project.root)
-    server = ThreadingHTTPServer((resolved_host, port), handler_cls)
+    server = ThreadingHTTPServer((resolved_host, resolved_port), handler_cls)
+    server.daemon_threads = True
+    actual_port = server.server_address[1]
     click.echo(f"Serving live PkDE Unified Dashboard for {project.root}")
-    click.echo(f"  Dashboard URL: http://{resolved_host}:{port}/")
-    click.echo(f"  Bundle API:    http://{resolved_host}:{port}/api/bundle")
-    click.echo(f"  SSE Stream:    http://{resolved_host}:{port}/api/stream")
+    click.echo(f"  Dashboard URL: http://{resolved_host}:{actual_port}/")
+    click.echo(f"  Bundle API:    http://{resolved_host}:{actual_port}/api/bundle")
+    click.echo(f"  SSE Stream:    http://{resolved_host}:{actual_port}/api/stream")
     click.echo(f"  Snapshot file: {dash_path}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         click.echo("\nShutting down dashboard server.")
     finally:
+        setattr(server, "_pkde_stopping", True)
         server.server_close()

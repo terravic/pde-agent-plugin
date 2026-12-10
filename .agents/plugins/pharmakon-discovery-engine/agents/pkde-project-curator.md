@@ -1,6 +1,6 @@
 ---
 name: pkde-project-curator
-description: Project Curator -- Project curator -- maintains a navigable website from the drug discovery project artifact hierarchy
+description: Project Curator -- Maintains a navigable website and interactive dashboard from the drug discovery project artifact hierarchy
 mainAgent: false
 subagent: true
 model: inherit

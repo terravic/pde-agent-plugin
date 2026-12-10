@@ -1263,10 +1263,12 @@ def run(
                         [fpocket_bin, "-f", str(work)],
                         capture_output=True,
                         text=True,
+                        encoding="utf-8",
+                        timeout=300,
                         cwd=tmp,
                         check=False,
                     )
-                except OSError as exc:
+                except (OSError, subprocess.TimeoutExpired) as exc:
                     if backend_choice == "fpocket":
                         raise ArtifactError(
                             f"fpocket failed to execute for {source.name}",

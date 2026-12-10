@@ -30,9 +30,10 @@ and state that the parent agent could not be determined.
 
 Store the resolved recipient name and reuse it for all reports (failure and success).
 
-The authoritative bootstrap procedure is documented in `tools/BOOTSTRAP.md`. The
-steps below follow that procedure. If this file and `BOOTSTRAP.md` disagree,
-`BOOTSTRAP.md` is correct.
+The authoritative bootstrap scripts live in `tools/bootstrap-preflight.sh` and
+`tools/install.sh` (see also `docs/quickstart-pilot.md`). The steps below follow
+that procedure. If this file and those scripts disagree, the scripts are
+authoritative.
 
 Your task prompt includes the program directory path and any configuration needed
 for initialization.
@@ -51,12 +52,11 @@ provisioning script are accessible at `./tools/install.sh`.
    ```
 
 2. If `./tools/install.sh` does not exist in the current working directory, check
-   whether `.pkde/scratchpad/pkde-repo/tools/install.sh` exists on the shared
-   scratchpad volume and symlink `tools` into the workspace:
+   whether `${PKDE_ROOT:-.}/tools/install.sh` is available at the configured
+   repository root:
 
    ```bash
-   ln -s .pkde/scratchpad/pkde-repo/tools tools
-   ls ./tools/install.sh
+   ls "${PKDE_ROOT:-.}/tools/install.sh"
    ```
 
    If `tools/install.sh` is still not found, STOP and report the missing tools
@@ -76,7 +76,7 @@ Check that the container has the system prerequisites `install.sh` needs:
 The preflight writes nothing and needs no privilege. It checks for `python3`,
 `python3-venv`, `python3-dev`, `build-essential`, Go 1.26.1 or newer used
 to build PkDE's vendored Hypex commands, and other system packages
-documented in `tools/BOOTSTRAP.md`. If anything is missing, it prints the exact
+checked by `tools/bootstrap-preflight.sh`. If anything is missing, it prints the exact
 `apt-get install` line.
 
 **Exit codes:**

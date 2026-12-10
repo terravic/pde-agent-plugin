@@ -24,12 +24,12 @@ def atomic_write_json(path: Path, data: Any) -> None:
     """
     fd, tmp = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
     try:
-        with os.fdopen(fd, "w") as fh:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(data, fh, indent=2)
             fh.write("\n")
             fh.flush()
             os.fsync(fh.fileno())
-        os.rename(tmp, path)
+        os.replace(tmp, path)
     except BaseException:
         try:
             os.unlink(tmp)
@@ -51,10 +51,10 @@ def atomic_write_npz(path: Path, matrix: scipy.sparse.spmatrix) -> None:
     os.close(fd)  # save_npz opens the path itself
     try:
         scipy.sparse.save_npz(tmp, matrix)
-        # fsync the written file
-        with open(tmp, "rb") as fh:
+        # fsync the written file (open read/write for cross-platform fsync compatibility)
+        with open(tmp, "r+b") as fh:
             os.fsync(fh.fileno())
-        os.rename(tmp, path)
+        os.replace(tmp, path)
     except BaseException:
         try:
             os.unlink(tmp)

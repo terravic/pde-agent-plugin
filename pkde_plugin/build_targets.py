@@ -45,7 +45,10 @@ from pkde.commands.dashboard import (  # noqa: E402
     _safe_yaml_dump,
     _safe_yaml_load,
 )
-from pkde_plugin.sync_skills_to_registry import package_all_skills_to_dir  # noqa: E402
+from pkde_plugin.sync_skills_to_registry import (  # noqa: E402
+    _is_safe_path_within,
+    package_all_skills_to_dir,
+)
 
 MISSING_FRONTMATTER_METADATA: dict[str, dict[str, Any]] = {
     "artifact-conventions": {
@@ -161,11 +164,12 @@ def _sanitize_single_skill_md(skill_md: Path, default_skill_name: str) -> bool:
         fm_yaml = _format_frontmatter_yaml(meta)
         text = f"---\n{fm_yaml}\n---\n\n{text.lstrip()}"
     else:
-        fm_data = (
+        parsed_fm = (
             yaml.safe_load(fm_match.group(1))
             if yaml is not None
             else _safe_yaml_load(fm_match.group(1))
-        ) or {}
+        )
+        fm_data = parsed_fm if isinstance(parsed_fm, dict) else {}
         if not fm_data.get("name"):
             fm_data["name"] = default_skill_name
         if not fm_data.get("description"):
@@ -213,6 +217,24 @@ def sanitize_and_fix_skills(skills_dir: Path) -> list[str]:
         updated_skills.append(skill_name)
 
     return updated_skills
+
+
+def _copy_skill_tree_safe(src_dir: Path, dst_dir: Path) -> None:
+    """Copy a skill directory while refusing symlinks and paths escaping src_dir."""
+    resolved_src = src_dir.resolve()
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for item in sorted(src_dir.rglob("*")):
+        if not _is_safe_path_within(item, resolved_src):
+            continue
+        if "__pycache__" in item.parts or item.name.endswith(".pyc") or item.name.startswith(".git"):
+            continue
+        rel = item.relative_to(src_dir)
+        target = dst_dir / rel
+        if item.is_dir():
+            target.mkdir(parents=True, exist_ok=True)
+        elif item.is_file():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(item, target)
 
 
 def build_agent_plugin(repo_root: Path) -> dict[str, Any]:
@@ -283,6 +305,7 @@ def build_agent_plugin(repo_root: Path) -> dict[str, Any]:
                 "cwd": ".",
                 "env": {
                     "PKDE_ROOT": ".",
+                    "PYTHONNOUSERSITE": "1",
                     "PYTHONPATH": ".:./tools:./tools/vendor/hypex",
                 },
             }
@@ -303,8 +326,8 @@ trigger: always_on
 
 1. **Two-Phase Execution Invariant**: Every `pkde` domain tool command (Phase 1: `fetch`/`run`/`compute`/`predict`) MUST be followed immediately by its corresponding `pkde <tool> analyze` (Phase 2) command before running any other tool.
 2. **Never Hand-Craft Layer 0 JSON**: All files in `raw/` must be produced by `pkde` CLI commands with matching `.meta.json` SHA-256 provenance sidecars and `.analysis.json` interpretation records.
-3. **Mandatory Relays & Inline Source Citations**: Every code in `mandatory_relays` from `.analysis.json` must be surfaced verbatim in Layer 1 Markdown reports (`**Relay: \\`<code>\\`**`), and every quantitative claim must cite its Layer 0 JSON path (`{source: raw/<category>/<file>#$.path}`).
-4. **Always Update the Interactive Dashboard**: After completing a scientific query or Work Order cycle, run `./bin/pkde dashboard build --standalone` (or `pkde_render_dashboard`) so `dashboard.html` reflects the latest multi-agent lineage graph and 14 scientific viewers.
+3. **Mandatory Relays & Inline Source Citations**: Every code in `mandatory_relays` from `.analysis.json` must be surfaced verbatim in Layer 1 Markdown reports (`**Relay: \\`<code>\\`**`), and every quantitative claim must cite its Layer 0 JSON path (`{source: raw/<category>/<file> $.path}`).
+4. **Always Update the Interactive Dashboard**: After completing a scientific query or Work Order cycle, run `./bin/pkde dashboard build --standalone` (or `pkde_render_dashboard`) so `dashboard.html` reflects the latest multi-agent lineage graph and 20 scientific studios.
 """
     (plugin_rules_dir / "pkde-scientific-integrity.md").write_text(
         rule_content, encoding="utf-8"
@@ -314,27 +337,28 @@ trigger: always_on
     src_skills_dir = repo_root / "skills"
     copied_skills: list[str] = []
     for sdir in sorted(src_skills_dir.iterdir()):
-        if not sdir.is_dir() or not (sdir / "SKILL.md").is_file():
+        if sdir.is_symlink() or not sdir.is_dir() or not (sdir / "SKILL.md").is_file():
             continue
         dest_sdir = plugin_skills_dir / sdir.name
-        shutil.copytree(sdir, dest_sdir)
+        _copy_skill_tree_safe(sdir, dest_sdir)
         copied_skills.append(sdir.name)
 
     ext_skills_dir = repo_root / "extensions" / "skills"
     if ext_skills_dir.is_dir():
         for sdir in sorted(ext_skills_dir.iterdir()):
-            if not sdir.is_dir() or not (sdir / "SKILL.md").is_file():
+            if sdir.is_symlink() or not sdir.is_dir() or not (sdir / "SKILL.md").is_file():
                 continue
             _sanitize_single_skill_md(sdir / "SKILL.md", sdir.name)
             dest_sdir = plugin_skills_dir / sdir.name
             if dest_sdir.exists():
                 shutil.rmtree(dest_sdir)
-            shutil.copytree(sdir, dest_sdir)
+            _copy_skill_tree_safe(sdir, dest_sdir)
             if sdir.name not in copied_skills:
                 copied_skills.append(sdir.name)
 
     # 6. Compile all 22 templates/<role>/ into .agents/plugins/pharmakon-discovery-engine/agents/pkde-<role>.md
-    roles_catalog = _load_roles_catalog()
+    templates_dir = repo_root / "templates"
+    roles_catalog = _load_roles_catalog(templates_dir if templates_dir.is_dir() else None)
     ext_grants_path = repo_root / "extensions" / "role-grants.yaml"
     if ext_grants_path.is_file():
         raw_grants = ext_grants_path.read_text(encoding="utf-8")
@@ -350,7 +374,6 @@ trigger: always_on
                             existing.append(sk)
                     roles_catalog[r_name]["skills"] = existing
 
-    templates_dir = repo_root / "templates"
     generated_agents: list[str] = []
 
     for role_name, role_info in sorted(roles_catalog.items()):
@@ -395,9 +418,16 @@ trigger: always_on
         else:
             agent_tools.append("send_message")
 
+        display_name = role_info["display_name"]
+        norm_disp = re.sub(r"[^a-z0-9]+", " ", display_name.lower()).strip()
+        norm_desc = re.sub(r"[^a-z0-9]+", " ", description.lower()).strip()
+        full_description = (
+            description if norm_desc.startswith(norm_disp) else f"{display_name} -- {description}"
+        )
+
         frontmatter = {
             "name": subagent_name,
-            "description": f"{role_info['display_name']} -- {description}",
+            "description": full_description,
             "mainAgent": is_orchestrator,
             "subagent": True,
             "model": "inherit",

@@ -22,7 +22,10 @@ from __future__ import annotations
 import json
 import math
 import subprocess
+import sys
 from pathlib import Path
+
+import pytest
 
 from pkde_plugin.tool_bridge import (
     REPO_ROOT,
@@ -197,14 +200,12 @@ def test_pocket_geometric_positive_vs_negative_control(tmp_path: Path) -> None:
     assert res_neg["data"]["n_pockets"] == 0
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell wrappers")
 def test_native_hypex_elo_prox_end_to_end_execution(tmp_path: Path) -> None:
     """Prove bin/hypex, bin/elo, and bin/prox execute real tournament datastore, Elo rating, and TF-IDF clustering."""
     hypex_bin = str(REPO_ROOT / "bin" / "hypex")
     elo_bin = str(REPO_ROOT / "bin" / "elo")
     prox_bin = str(REPO_ROOT / "bin" / "prox")
-    schema_dir = str(
-        REPO_ROOT / "tools" / "vendor" / "hypex" / "hypothesis-explorer" / "schemas"
-    )
 
     def _run_tournament(run_name: str, winner_id: str) -> dict:
         base_dir = tmp_path / run_name
@@ -214,8 +215,6 @@ def test_native_hypex_elo_prox_end_to_end_execution(tmp_path: Path) -> None:
                 hypex_bin,
                 "--run-dir",
                 str(base_dir),
-                "--schema-dir",
-                schema_dir,
                 "init-run",
                 "run-01",
                 "--goal",
@@ -314,8 +313,6 @@ def test_native_hypex_elo_prox_end_to_end_execution(tmp_path: Path) -> None:
                     hypex_bin,
                     "--run-dir",
                     str(base_dir),
-                    "--schema-dir",
-                    schema_dir,
                     "--run",
                     "run-01",
                     "add-hypothesis",
@@ -348,8 +345,6 @@ def test_native_hypex_elo_prox_end_to_end_execution(tmp_path: Path) -> None:
                 hypex_bin,
                 "--run-dir",
                 str(base_dir),
-                "--schema-dir",
-                schema_dir,
                 "--run",
                 "run-01",
                 "add-match",

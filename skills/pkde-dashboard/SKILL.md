@@ -39,7 +39,7 @@ Use this skill whenever you need to build, update, or serve the unified **Multi-
 
 ### 2. Build Self-Contained Standalone Snapshot (`dashboard.html`)
 ```bash
-python3 skills/pkde-dashboard/scripts/render_dashboard.py
+./.venv/bin/python skills/pkde-dashboard/scripts/render_dashboard.py
 # Or directly via the pkde CLI:
 ./bin/pkde dashboard build --standalone --json
 ```

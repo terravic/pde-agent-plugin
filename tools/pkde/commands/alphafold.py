@@ -64,6 +64,7 @@ from ..core.errors import (
     UsageError,
 )
 from ..core.output import Emitter
+from ..core.paths import is_safe_to_open
 from ..core.qps import qps_for_host
 
 TOOL_AFDB = "alphafold-db"
@@ -960,23 +961,60 @@ def _resolve_lock_path() -> Path:
     return lock_dir / "af3.lock"
 
 
+def _try_lock_nonblocking(fd: int) -> bool:
+    """Attempt a non-blocking exclusive file lock across POSIX and Windows."""
+    try:
+        import fcntl
+
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            return False
+    except ImportError:
+        pass
+    try:
+        import msvcrt
+
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            return True
+        except OSError:
+            return False
+    except ImportError:
+        return True
+
+
+def _unlock_fd(fd: int) -> None:
+    """Release an exclusive file lock acquired by :func:`_try_lock_nonblocking`."""
+    try:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return
+    except ImportError:
+        pass
+    try:
+        import msvcrt
+
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    except (ImportError, OSError):
+        pass
+
+
 def _acquire_lock_bounded(fd: int, deadline_mono: float) -> None:
-    """Acquire an exclusive flock on *fd*, raising if *deadline_mono* elapses.
+    """Acquire an exclusive file lock on *fd*, raising if *deadline_mono* elapses.
 
     Uses non-blocking attempts with a short polling interval so that the
     ``--deadline`` timer is respected even while waiting for the lock.
 
     Raises :class:`EndpointUnavailable` on timeout.
     """
-    import fcntl
-
     while True:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if _try_lock_nonblocking(fd):
             return  # lock acquired
-        except OSError:
-            # EWOULDBLOCK / EAGAIN -- lock is held by another process
-            pass
         if time.monotonic() >= deadline_mono:
             raise EndpointUnavailable(
                 "timed out waiting for the AF3 lock file -- another "
@@ -1128,15 +1166,18 @@ def predict(
     limit = time.monotonic() + deadline
     attempts = 0
 
-    import fcntl
-
-    fd = os.open(
-        str(lock_path),
-        os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW,
-        0o600,
-    )
+    if not is_safe_to_open(lock_path):
+        raise Refusal(
+            f"refusing to open symlinked AF3 lock file: {lock_path}",
+            detail="symlink exploitation guard",
+        )
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(lock_path), open_flags, 0o600)
+    locked = False
     try:
         _acquire_lock_bounded(fd, limit)
+        locked = True
         while True:
             attempts += 1
             if time.monotonic() > limit:
@@ -1216,7 +1257,8 @@ def predict(
                 f"AF3 endpoint returned HTTP {status}", detail=detail[:500]
             )
     finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
+        if locked:
+            _unlock_fd(fd)
         os.close(fd)
 
     parsed = json.loads(data)

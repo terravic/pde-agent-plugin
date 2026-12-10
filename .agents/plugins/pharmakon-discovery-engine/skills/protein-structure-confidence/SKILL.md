@@ -217,10 +217,9 @@ proceed on an assumed result.
 - **AF3 cold-start delay misread as failure.** The endpoint scales from
   zero and may return 429 for several minutes. The CLI retries within
   the deadline. A timeout after exhausting the deadline is a real
-  failure; a 429 during warm-up is not. Signal
-  `agent-status blocked "AF3 prediction in progress"` before
-  invoking `pkde alphafold predict` so the stall detector does not
-  false-positive on the wait.
+  failure; a 429 during warm-up is not. Report an in-progress waiting
+  status to the orchestrator before invoking `pkde alphafold predict`
+  so long-running predictions are not mistaken for stalls.
 - **Docking scores in a disordered region.** If the pLDDT verdict or
   advisory restricts downstream work to ordered domains, docking into
   disordered residues produces scores that are not meaningful. The

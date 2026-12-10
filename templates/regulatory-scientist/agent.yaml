@@ -17,6 +17,8 @@ system_prompt: system-prompt.md
 
 skills:
   - uri: "skills/citation-resolution"
+  - uri: "skills/competitive-differentiation"
+  - uri: "skills/manufacturing-feasibility"
   - uri: "skills/preclinical-safety-assessment"
   - uri: "skills/in-vivo-pk-analysis"
   - uri: "skills/compound-property-profile"

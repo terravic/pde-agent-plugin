@@ -53,12 +53,21 @@ def _load_spec_arg(raw: str) -> Any:
     spec_path = Path(text).expanduser().resolve()
     if not spec_path.is_file():
         raise SystemExit(f"dispatch_workorder.py: spec file not found: {spec_path}")
-    raw_text = spec_path.read_text(encoding="utf-8")
+    try:
+        raw_text = spec_path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise SystemExit(f"dispatch_workorder.py: failed to read {spec_path}: {exc}") from exc
     if spec_path.suffix.lower() in (".yaml", ".yml"):
         if yaml is None:
             raise SystemExit("dispatch_workorder.py: PyYAML is required to read YAML specs")
-        return yaml.safe_load(raw_text)
-    return json.loads(raw_text)
+        try:
+            return yaml.safe_load(raw_text)
+        except yaml.YAMLError as exc:
+            raise SystemExit(f"dispatch_workorder.py: invalid YAML in {spec_path}: {exc}") from exc
+    try:
+        return json.loads(raw_text)
+    except ValueError as exc:
+        raise SystemExit(f"dispatch_workorder.py: invalid JSON in {spec_path}: {exc}") from exc
 
 
 def main() -> int:
@@ -87,7 +96,11 @@ def main() -> int:
     args = parser.parse_args()
 
     loaded = _load_spec_arg(args.specs)
-    if isinstance(loaded, dict) and isinstance(loaded.get("work_orders"), list):
+    if isinstance(loaded, dict) and "work_orders" in loaded:
+        if not isinstance(loaded["work_orders"], list):
+            raise SystemExit(
+                "dispatch_workorder.py: 'work_orders' must be a list of work-order specs"
+            )
         res = pkde_dispatch_cohort(specs=loaded["work_orders"], project_dir=args.project)
     elif isinstance(loaded, list):
         res = pkde_dispatch_cohort(specs=loaded, project_dir=args.project)

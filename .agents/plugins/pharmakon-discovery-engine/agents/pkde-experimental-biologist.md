@@ -1,6 +1,6 @@
 ---
 name: pkde-experimental-biologist
-description: Experimental Biologist -- Experimental biologist for assay design, high-throughput screening, CRISPR validation, and cellular pharmacology
+description: Experimental biologist for assay design, high-throughput screening, CRISPR validation, and cellular pharmacology
 mainAgent: false
 subagent: true
 model: inherit

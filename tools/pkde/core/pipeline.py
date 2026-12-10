@@ -23,17 +23,17 @@ from typing import Any
 
 def slug(smiles: str) -> str:
     """Derive a deterministic, filesystem-safe slug from canonical SMILES."""
-    s = re.sub(r"[^A-Za-z0-9._-]+", "-", smiles).strip("-").lower()
-    if not s or len(s) < 3:
-        s = "mol-" + hashlib.sha256(smiles.encode()).hexdigest()[:16]
+    s = re.sub(r"[^A-Za-z0-9._-]+", "-", smiles).strip("-.").lower()
+    if not s or len(s) < 3 or s in (".", ".."):
+        s = "mol-" + hashlib.sha256(smiles.encode("utf-8")).hexdigest()[:16]
     return s[:80]
 
 
 def name_slug(name: str | None, smiles: str) -> str:
     """Return a filesystem-safe identifier from a name or SMILES."""
     if name:
-        s = re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-").lower()
-        if s and len(s) >= 2:
+        s = re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-.").lower()
+        if s and len(s) >= 2 and s not in (".", ".."):
             return s[:80]
     return slug(smiles)
 
@@ -112,6 +112,8 @@ def prepare_ligand_pdbqt(sdf_path: Path, output_path: Path) -> bool:
             [script, "-i", str(sdf_path), "-o", str(output_path)],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            timeout=120,
             check=False,
         )
         return (
@@ -119,7 +121,7 @@ def prepare_ligand_pdbqt(sdf_path: Path, output_path: Path) -> bool:
             and output_path.is_file()
             and output_path.stat().st_size > 0
         )
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         return False
 
 
@@ -152,9 +154,16 @@ def run_docking(
     except (json.JSONDecodeError, OSError):
         return None
 
+    if not isinstance(gridbox_doc, dict):
+        return None
     center = gridbox_doc.get("center")
     size = gridbox_doc.get("size")
-    if not center or not size:
+    if (
+        not isinstance(center, (list, tuple))
+        or len(center) < 3
+        or not isinstance(size, (list, tuple))
+        or len(size) < 3
+    ):
         return None
 
     with tempfile.NamedTemporaryFile(
@@ -190,12 +199,17 @@ def run_docking(
             "--out",
             str(poses_path),
         ]
-        completed = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        try:
+            completed = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=600,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
 
         if completed.returncode != 0 or not poses_path.is_file():
             return None

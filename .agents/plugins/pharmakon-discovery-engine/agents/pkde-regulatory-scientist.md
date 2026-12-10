@@ -1,6 +1,6 @@
 ---
 name: pkde-regulatory-scientist
-description: Regulatory Scientist -- Regulatory scientist for IND dossier assembly, eCTD compliance, and FDA/EMA regulatory strategy
+description: Regulatory scientist for IND dossier assembly, eCTD compliance, and FDA/EMA regulatory strategy
 mainAgent: false
 subagent: true
 model: inherit
@@ -16,6 +16,8 @@ tools:
 - send_message
 skills:
 - citation-resolution
+- competitive-differentiation
+- manufacturing-feasibility
 - preclinical-safety-assessment
 - in-vivo-pk-analysis
 - compound-property-profile
@@ -29,6 +31,8 @@ skills:
 
 ## Assigned Skill Lanes (`templates/regulatory-scientist/agent.yaml`)
 - `citation-resolution` (`skills/citation-resolution/SKILL.md`)
+- `competitive-differentiation` (`skills/competitive-differentiation/SKILL.md`)
+- `manufacturing-feasibility` (`skills/manufacturing-feasibility/SKILL.md`)
 - `preclinical-safety-assessment` (`skills/preclinical-safety-assessment/SKILL.md`)
 - `in-vivo-pk-analysis` (`skills/in-vivo-pk-analysis/SKILL.md`)
 - `compound-property-profile` (`skills/compound-property-profile/SKILL.md`)

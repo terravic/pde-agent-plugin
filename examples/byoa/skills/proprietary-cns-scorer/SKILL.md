@@ -54,5 +54,5 @@ When writing a Layer 1 finding in `findings/`, you MUST:
    - `**Relay: \`custom.uncalibrated_threshold\`**` (when uncalibrated cutoffs are used)
    - `**Relay: \`custom.liability_flagged\`**` (when one or more candidates classify as `FAIL`)
 2. Cite the exact JSON paths for all quantitative claims, for example:
-   - `{source: raw/mpo/cns-lead-series.custom.analysis.json#$.metrics.max}`
-   - `{source: raw/mpo/cns-lead-series.custom.analysis.json#$.assessment.top_candidate}`
+   - `{source: raw/mpo/cns-lead-series.custom.analysis.json $.metrics.max}`
+   - `{source: raw/mpo/cns-lead-series.custom.analysis.json $.assessment.top_candidate}`

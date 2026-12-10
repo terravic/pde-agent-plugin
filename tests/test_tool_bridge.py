@@ -15,14 +15,24 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 
+import pytest
+
+import pkde_plugin
+from pkde.core import controlstore
 from pkde.core.env import CLI_VERSION
 from pkde.core.provenance import sha256_file
+from pkde_plugin import mcp_server, tool_bridge
 from pkde_plugin.mcp_server import mcp
 from pkde_plugin.tool_bridge import (
     pkde_dispatch_workorder,
     pkde_exec,
+    pkde_manage_cohort,
     pkde_render_dashboard,
     pkde_validate_and_gate,
 )
@@ -236,7 +246,7 @@ def test_data_integrity_failure_halts_without_retry(tmp_path: Path) -> None:
     assert "source_tags_resolve" in gate["checks_failed"]
 
 
-async def test_mcp_server_exposes_all_6_tools_with_complete_boolean_annotations() -> None:
+async def test_mcp_server_exposes_all_8_tools_with_complete_boolean_annotations() -> None:
     assert mcp.name == "pkde-engine"
     tools = await mcp.list_tools()
     by_name = {t.name: t for t in tools}
@@ -362,20 +372,23 @@ def test_hermetic_pythonpath_isolation(tmp_path: Path) -> None:
     with patch.dict(os.environ, {"PYTHONPATH": str(poison_dir), "PKDE_OFFLINE": "1"}):
         built_env = _build_env(tmp_path / "ws")
         assert str(poison_dir) not in built_env["PYTHONPATH"].split(os.pathsep)
+        assert built_env["PKDE_TOOLS_HOME"] == str(REPO_ROOT / "tools")
 
-        proc = subprocess.run(
-            [str(REPO_ROOT / "bin" / "pkde"), "doctor", "--json"],
-            cwd=str(REPO_ROOT),
-            env={**os.environ, "PYTHONPATH": str(poison_dir), "PKDE_OFFLINE": "1"},
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-        assert proc.returncode == 0, f"Doctor failed under poisoned PYTHONPATH: {proc.stderr}"
-        payload = json.loads(proc.stdout)
-        assert payload["ok"] is True
+        if sys.platform != "win32":
+            proc = subprocess.run(
+                [str(REPO_ROOT / "bin" / "pkde"), "doctor", "--json"],
+                cwd=str(REPO_ROOT),
+                env={**os.environ, "PYTHONPATH": str(poison_dir), "PKDE_OFFLINE": "1"},
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert proc.returncode == 0, f"Doctor failed under poisoned PYTHONPATH: {proc.stderr}"
+            payload = json.loads(proc.stdout)
+            assert payload["ok"] is True
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell wrapper")
 def test_doctor_offline_degraded_mode(tmp_path: Path) -> None:
     """Verify pkde doctor reports execution_mode='degraded_offline' when outbound network is unavailable."""
     import os
@@ -536,6 +549,315 @@ assert len(tool_names) == 8
         timeout=10,
     )
     assert proc.returncode == 0, f"Stdlib MCP fallback failed:\n{proc.stderr}"
+
+
+def test_active_pointer_s006_confinement_in_bridge_and_env_sh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S-006: active-project.json pointing outside repo or non-dict JSON must be rejected."""
+    fake_repo = tmp_path / "repo"
+    (fake_repo / ".pkde-workspace").mkdir(parents=True)
+    outside = tmp_path / "outside_evil"
+    (outside / ".pkde").mkdir(parents=True)
+
+    ptr = fake_repo / ".pkde-workspace" / "active-project.json"
+    ptr.write_text(json.dumps({"project_root": str(outside)}), encoding="utf-8")
+
+    monkeypatch.delenv("PKDE_DISABLE_ACTIVE_POINTER", raising=False)
+    monkeypatch.setattr(tool_bridge, "REPO_ROOT", fake_repo)
+    assert tool_bridge._resolve_active_pointer_workspace() is None
+
+    # Non-dict JSON must also fail safely without crashing
+    ptr.write_text('["not-a-dict"]', encoding="utf-8")
+    assert tool_bridge._resolve_active_pointer_workspace() is None
+
+    # Verify bin/env.sh also enforces S-006 repo confinement
+    if sys.platform != "win32":
+        (fake_repo / "bin").mkdir()
+        shutil.copy2(tool_bridge.TOOLS_DIR.parent / "bin" / "env.sh", fake_repo / "bin" / "env.sh")
+        ptr.write_text(json.dumps({"project_root": str(outside)}), encoding="utf-8")
+        res = subprocess.run(
+            ["bash", "-c", f'source "{fake_repo / "bin" / "env.sh"}"; printf "%s" "$PKDE_PROJECT"'],
+            env={
+                "PATH": os.environ.get("PATH", ""),
+                "PKDE_PYTHON": sys.executable,
+            },
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert res.returncode == 0, res.stderr
+        assert Path(res.stdout).resolve() == (fake_repo / ".pkde-workspace" / "default-program").resolve()
+
+
+def test_resource_class_traversal_rejected_and_corrupt_lease_tolerated(tmp_path: Path) -> None:
+    """Unvalidated resource_class must not overwrite outside files or orphan WO/RUN records."""
+    ws = tmp_path / "ws-lease-sec"
+    outside_secret = tmp_path / "outside_secret.json"
+    outside_secret.write_text(
+        json.dumps({"state": "held", "work_order_id": "WO-999", "expires_at": "2000-01-01T00:00:00Z"}),
+        encoding="utf-8",
+    )
+
+    bad = pkde_dispatch_workorder(
+        {
+            "requested_role": "structural-biologist",
+            "decision_question": "Attempt traversal via resource_class",
+            "resource_class": "../../../outside_secret",
+            "deliverables": {
+                "layer_0_classes": ["structures"],
+                "layer_1": ["findings/structural-biology/test.md"],
+            },
+        },
+        project_dir=str(ws),
+    )
+    assert bad["ok"] is False
+    assert bad["status"] == "INVALID_SPEC"
+    assert json.loads(outside_secret.read_text(encoding="utf-8"))["state"] == "held"
+    assert controlstore.list_records(ws, "work-order") == []
+    assert controlstore.list_records(ws, "run") == []
+
+    # Corrupt lease file must not crash _renew_resource_leases_for_wo
+    good = pkde_dispatch_workorder(
+        {
+            "requested_role": "structural-biologist",
+            "decision_question": "Hold valid af3 lease",
+            "resource_class": "af3",
+            "deliverables": {
+                "layer_0_classes": ["structures"],
+                "layer_1": ["findings/structural-biology/valid.md"],
+            },
+        },
+        project_dir=str(ws),
+    )
+    assert good["ok"] is True
+    (ws / ".pkde" / "control" / "leases" / "corrupt.json").write_text("{corrupt", encoding="utf-8")
+    renew = pkde_manage_cohort(
+        action="renew_lease",
+        work_order_id=good["work_order_id"],
+        project_dir=str(ws),
+    )
+    assert renew["ok"] is True
+    assert renew["status"] == "LEASE_RENEWED"
+
+
+def test_fail_closed_cohort_action_gate_ids_and_spec_types(tmp_path: Path) -> None:
+    """Unknown cohort actions, comma-only/blank WO IDs, and bad spec types must fail closed."""
+    ws = tmp_path / "ws-fail-closed"
+    bad_act = pkde_manage_cohort(action="typo_action", project_dir=str(ws))
+    assert bad_act["ok"] is False
+    assert bad_act["status"] == "INVALID_ACTION"
+
+    comma_gate = pkde_validate_and_gate(",", project_dir=str(ws))
+    assert comma_gate["ok"] is False
+    assert comma_gate["status"] == "INVALID_WORK_ORDER_ID"
+
+    blank_gate = pkde_validate_and_gate("   ", project_dir=str(ws))
+    assert blank_gate["ok"] is False
+    assert blank_gate["status"] == "INVALID_WORK_ORDER_ID"
+
+    # Whitespace-padded WO ID strips cleanly rather than returning NOT_FOUND
+    disp = pkde_dispatch_workorder(
+        {
+            "requested_role": "computational-biologist",
+            "decision_question": "Check padded WO ID trimming",
+            "deliverables": {
+                "layer_0_classes": ["genomics"],
+                "layer_1": ["findings/computational-biology/pad.md"],
+            },
+        },
+        project_dir=str(ws),
+    )
+    assert disp["ok"] is True
+    padded_gate = pkde_validate_and_gate(f"  {disp['work_order_id']}  ", project_dir=str(ws))
+    assert padded_gate["status"] != "NOT_FOUND"
+    assert padded_gate["work_order_id"] == disp["work_order_id"]
+
+    # Bad spec types must return INVALID_SPEC instead of raising TypeError/ValueError
+    base_spec = {
+        "requested_role": "computational-biologist",
+        "decision_question": "Validate spec types",
+        "deliverables": {
+            "layer_0_classes": ["genomics"],
+            "layer_1": ["findings/computational-biology/x.md"],
+        },
+    }
+    for bad_override in (
+        {"stage": None},
+        {"stage": "not-a-stage"},
+        {"cycle": "abc"},
+        {"cycle": 0},
+        {"dependencies": "WO-001"},
+        {"deliverables": {"layer_0_classes": ["genomics"], "layer_1": [""]}},
+    ):
+        res = pkde_dispatch_workorder({**base_spec, **bad_override}, project_dir=str(ws))
+        assert res["ok"] is False, bad_override
+        assert res["status"] == "INVALID_SPEC", (bad_override, res)
+
+
+def test_build_env_exports_tools_home_and_clears_stale_attribution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_build_env must export PKDE_TOOLS_HOME and never leak stale ambient PKDE_* attribution."""
+    monkeypatch.setenv("PKDE_WORK_ORDER_ID", "WO-OLD")
+    monkeypatch.setenv("PKDE_RUN_ID", "RUN-OLD")
+    monkeypatch.setenv("PKDE_AGENT_ROLE", "medicinal-chemist")
+    monkeypatch.setenv("PKDE_AGENT_SLUG", "pkde-medicinal-chemist-wo-old")
+
+    env_new = tool_bridge._build_env(
+        tmp_path / "ws",
+        work_order_id="WO-NEW",
+        agent_role="structural-biologist",
+    )
+    assert env_new["PKDE_TOOLS_HOME"] == str(tool_bridge.TOOLS_DIR)
+    assert env_new["PKDE_WORK_ORDER_ID"] == "WO-NEW"
+    assert env_new["PKDE_AGENT_ROLE"] == "structural-biologist"
+    assert env_new["PKDE_AGENT_SLUG"] == "pkde-structural-biologist-wo-new"
+    assert "PKDE_RUN_ID" not in env_new
+
+    env_plain = tool_bridge._build_env(tmp_path / "ws")
+    for var in ("PKDE_WORK_ORDER_ID", "PKDE_RUN_ID", "PKDE_AGENT_ROLE", "PKDE_AGENT_SLUG"):
+        assert var not in env_plain
+
+
+def test_pkde_exec_boundary_errors_and_leading_project_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Invalid PKDE_PYTHON/PKDE_EXEC_TIMEOUT/quotes fail closed; leading --project reconciles workspace."""
+    ws1 = tmp_path / "ws1"
+    ws2 = tmp_path / "ws2"
+
+    # Unbalanced quotes
+    bad_q = pkde_exec('doctor "--unterminated', project_dir=str(ws1), auto_refresh_dashboard=False)
+    assert bad_q["ok"] is False and bad_q["exit_code"] == 2
+
+    # Invalid PKDE_PYTHON fails closed naming PKDE_PYTHON
+    monkeypatch.setenv("PKDE_PYTHON", "/nonexistent/python999")
+    with pytest.raises(RuntimeError, match="PKDE_PYTHON"):
+        tool_bridge._resolve_pkde_python()
+    bad_py = pkde_exec("doctor --json", project_dir=str(ws1), auto_refresh_dashboard=False)
+    assert bad_py["ok"] is False and "PKDE_PYTHON" in str(bad_py["error"])
+    monkeypatch.delenv("PKDE_PYTHON", raising=False)
+
+    # Invalid PKDE_EXEC_TIMEOUT values fail closed
+    for bad_t in ("not-a-number", "0", "-5", "nan", "inf"):
+        monkeypatch.setenv("PKDE_EXEC_TIMEOUT", bad_t)
+        res_t = pkde_exec("doctor --json", project_dir=str(ws1), auto_refresh_dashboard=False)
+        assert res_t["ok"] is False and "PKDE_EXEC_TIMEOUT" in str(res_t["error"])
+    monkeypatch.delenv("PKDE_EXEC_TIMEOUT", raising=False)
+
+    # Leading --project reconciles project_dir and dashboard refresh target
+    res_proj = pkde_exec(
+        ["--project", str(ws2), "doctor", "--json"],
+        project_dir=str(ws1),
+        auto_refresh_dashboard=True,
+    )
+    assert res_proj["ok"] is True
+    assert Path(res_proj["project_dir"]).resolve() == ws2.resolve()
+    assert (ws2 / "dashboard.html").is_file()
+
+
+def test_mcp_bootstrap_session_honors_pkde_dashboard_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """mcp_server.pkde_bootstrap_session must default host=None so PKDE_DASHBOARD_HOST is honored."""
+    captured: dict[str, object] = {}
+
+    def _fake_bootstrap(project_root, **kwargs):
+        captured.update(kwargs)
+        return {"ok": True, "host": kwargs["host"], "project_dir": str(project_root)}
+
+    monkeypatch.setenv("PKDE_DASHBOARD_HOST", "0.0.0.0")
+    monkeypatch.setattr(tool_bridge, "bootstrap_prompt_session", _fake_bootstrap)
+    res = mcp_server.pkde_bootstrap_session(
+        prompt="Verify host env propagation",
+        project_dir=str(tmp_path / "ws-host"),
+        start_server=False,
+    )
+    assert res["ok"] is True
+    assert captured["host"] == "0.0.0.0"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell launchers")
+def test_shell_launchers_zsh_invalid_python_and_sibling_tools_bin() -> None:
+    """Verify bin/env.sh fails closed on bad PKDE_PYTHON, works in zsh, and tools/bin/pkde + bin/prox work."""
+    repo = tool_bridge.REPO_ROOT
+
+    # 1. Invalid PKDE_PYTHON fails closed in bin/env.sh
+    bad_env = subprocess.run(
+        ["bash", "-c", f'PKDE_PYTHON=/nonexistent/python999 source "{repo / "bin" / "env.sh"}"'],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert bad_env.returncode != 0
+    assert "PKDE_PYTHON" in bad_env.stderr
+
+    # 2. zsh sourcing resolves PKDE_ROOT to repo root (not parent directory)
+    if shutil.which("zsh"):
+        zsh_res = subprocess.run(
+            ["zsh", "-c", f'source "{repo / "bin" / "env.sh"}"; printf "%s" "$PKDE_ROOT"'],
+            cwd=str(repo.parent),
+            env={"PATH": os.environ.get("PATH", ""), "PKDE_DISABLE_ACTIVE_POINTER": "1"},
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        assert zsh_res.returncode == 0, zsh_res.stderr
+        assert Path(zsh_res.stdout).resolve() == repo.resolve()
+
+    # 3. tools/bin/pkde runs cleanly
+    tb_pkde = subprocess.run(
+        [str(repo / "tools" / "bin" / "pkde"), "--version"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert tb_pkde.returncode == 0, tb_pkde.stderr
+    assert "pkde" in tb_pkde.stdout.lower()
+
+    # 4. bin/prox shows prog_name 'prox' and fails closed on bad PKDE_PYTHON
+    prox_help = subprocess.run(
+        [str(repo / "bin" / "prox"), "--help"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert prox_help.returncode == 0, prox_help.stderr
+    assert "Usage: prox" in prox_help.stdout
+
+    prox_bad = subprocess.run(
+        [str(repo / "bin" / "prox"), "--help"],
+        env={**os.environ, "PKDE_PYTHON": "/nonexistent/python999"},
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert prox_bad.returncode != 0
+    assert "PKDE_PYTHON" in prox_bad.stderr
+
+
+def test_pkde_plugin_exports_all_8_bridge_functions() -> None:
+    expected = {
+        "pkde_bootstrap_session",
+        "pkde_exec",
+        "pkde_dispatch_workorder",
+        "pkde_dispatch_cohort",
+        "pkde_manage_cohort",
+        "pkde_log_agent_message",
+        "pkde_validate_and_gate",
+        "pkde_render_dashboard",
+    }
+    assert set(pkde_plugin.__all__) == expected
+    for name in expected:
+        assert callable(getattr(pkde_plugin, name))
+
 
 
 

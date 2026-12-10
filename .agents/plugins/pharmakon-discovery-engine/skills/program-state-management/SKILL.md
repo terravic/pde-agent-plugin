@@ -151,9 +151,9 @@ When concept records exist under `.pkde/control/concepts/`, the
 following additional rules apply:
 
 **Concept state machine.** Concept state transitions follow the
-transition table in `core/concepts.py` (`CONCEPT_TRANSITIONS`).
+transition table in `tools/pkde/core/concepts.py` (`CONCEPT_TRANSITIONS`).
 Use `validate_transition("concept", current, target)` from
-`statemachine.py` to enforce legal transitions.  Terminal states
+`tools/pkde/core/statemachine.py` to enforce legal transitions.  Terminal states
 (`terminated`, `withdrawn`) have no outgoing transitions.
 
 **Charter-linkage gate.** A concept cannot transition from `draft`

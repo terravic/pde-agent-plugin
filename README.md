@@ -181,11 +181,11 @@ Every tool registered on `pkde-engine` declares explicit boolean values (`true` 
 
 | MCP Tool Name | Parameters | Purpose & Return Value | `readOnlyHint` | `destructiveHint` | `idempotentHint` | `openWorldHint` |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: |
-| **`pkde_bootstrap_session`** | `prompt: str`, `program_name?: str`, `stage?: int`, `project_dir?: str`, `host: str = "127.0.0.1"`, `port: int = 8765`, `start_server: bool = True`, `fresh: bool = False`, `target?: str`, `indication?: str`, `modality?: str` | Initializes `.pkde/program.yaml` from the user's prompt, logs `prompt.received`, builds the initial `dashboard.html`, and starts/verifies the live HTTP+SSE dashboard server on `127.0.0.1:8765`. | `false` | `false` | `false` | `false` |
-| **`pkde_exec`** | `command: str`, `project_dir?: str`, `auto_refresh_dashboard: bool = True`, `work_order_id?: str`, `agent_role?: str`, `run_id?: str` | Executes any `pkde` CLI command (e.g., `"doctor --json"`, `"genetics fetch EGFR --json"`, `"genetics analyze raw/genetics/EGFR.gnomad-constraint.json --json"`), parses JSON stdout/stderr, and refreshes `dashboard.html`. | `false` | `true` | `false` | `true` |
-| **`pkde_dispatch_workorder`** | `spec: dict[str, Any]`, `project_dir?: str` | Automates the 4-step Work Order intake ceremony: writes the spec YAML, creates and commits `WO-###`, freezes the context snapshot (`CTX-*`), acquires any non-standard resource lease, starts `RUN-###`, and returns the `specialist_brief` and `subagent_invocation`. | `false` | `false` | `false` | `false` |
+| **`pkde_bootstrap_session`** | `prompt: str`, `program_name?: str`, `stage?: int`, `project_dir?: str`, `host?: str` (defaults to `127.0.0.1` or `PKDE_DASHBOARD_HOST`), `port: int = 8765`, `start_server: bool = True`, `fresh: bool = False`, `target?: str`, `indication?: str`, `modality?: str` | Initializes `.pkde/program.yaml` from the user's prompt, logs `prompt.received`, builds the initial `dashboard.html`, and starts/verifies the live HTTP+SSE dashboard server on `127.0.0.1:8765`. | `false` | `false` | `false` | `false` |
+| **`pkde_exec`** | `command: str`, `project_dir?: str`, `auto_refresh_dashboard: bool = True`, `work_order_id?: str`, `agent_role?: str`, `run_id?: str`, `agent_slug?: str` | Executes any `pkde` CLI command (e.g., `"doctor --json"`, `"genetics fetch EGFR --json"`, `"genetics analyze EGFR --json"`), parses JSON stdout/stderr, and refreshes `dashboard.html`. | `false` | `true` | `false` | `true` |
+| **`pkde_dispatch_workorder`** | `spec: dict[str, Any]`, `project_dir?: str` | Automates the 4-step Work Order intake ceremony: writes the spec YAML, creates and commits `WO-###`, freezes the context snapshot (`WO-###-r1.json`), acquires any non-standard resource lease, starts `RUN-###`, and returns the `specialist_brief` and `subagent_invocation`. | `false` | `false` | `false` | `false` |
 | **`pkde_dispatch_cohort`** | `specs: list[dict[str, Any]]`, `project_dir?: str` | Dispatches multiple Work Orders across multiple specialist personas with dependency and resource-lease wave scheduling, returning Wave 1 `subagent_invocations` ready for parallel subagent execution. | `false` | `false` | `false` | `false` |
-| **`pkde_manage_cohort`** | `action: str = "status"`, `work_order_ids?: str`, `subagent_bindings?: str`, `project_dir?: str`, `work_order_id?: str`, `subagent_id?: str`, `run_id?: str` | Manages a multi-persona cohort (`status`, `bind_subagent`, `advance_wave`, `validate_cohort`, `renew_lease`) across active Work Orders and subagent runs. | `false` | `false` | `false` | `false` |
+| **`pkde_manage_cohort`** | `action: str = "status"`, `work_order_ids?: list[str] \| str`, `subagent_bindings?: dict[str, str] \| str`, `project_dir?: str`, `work_order_id?: str`, `subagent_id?: str`, `run_id?: str` | Manages a multi-persona cohort (`status`, `bind_subagent`, `advance_wave`, `validate_cohort`, `renew_lease`) across active Work Orders and subagent runs. | `false` | `false` | `false` | `false` |
 | **`pkde_log_agent_message`** | `from_agent: str`, `to_agent: str`, `summary: str`, `work_order_id?: str`, `project_dir?: str` | Appends an explicit `agent.message` inter-agent communication event to `.pkde/control/events.ndjson` and refreshes `dashboard.html`. | `false` | `false` | `false` | `false` |
 | **`pkde_validate_and_gate`** | `work_order_id: str`, `run_id?: str`, `project_dir?: str` | Transitions the work order to `submitted`, runs the 10-check mechanical validator (`pkde validate check`), and routes to `PASSED` (releases leases and advances newly unblocked waves), `CORRECTION_REQUIRED` (up to 2 in-place retry cycles), or `DATA_INTEGRITY_FAILURE` (immediate halt). | `false` | `false` | `false` | `false` |
 | **`pkde_render_dashboard`** | `project_dir?: str`, `output_path?: str` | Deterministically builds the self-contained interactive `dashboard.html` from the workspace's Layer 0-4 artifacts and control-plane records and returns summary metrics. | `false` | `false` | `true` | `false` |
@@ -204,7 +204,7 @@ pkde_bootstrap_session(
 
 # 2. Execute a two-phase domain workflow via pkde_exec (Phase 1 fetch -> Phase 2 analyze)
 pkde_exec(command="genetics fetch EGFR --json")
-pkde_exec(command="genetics analyze raw/genetics/EGFR.gnomad-constraint.json --json")
+pkde_exec(command="genetics analyze EGFR --json")
 
 # 3. Dispatch a tracked multi-agent Work Order with an exclusive resource lease
 dispatch = pkde_dispatch_workorder(
@@ -265,7 +265,7 @@ When you submit a prompt in the agent harness, execution flows through four laye
 1. **Session Bootstrap & Preflight Readiness (`scripts/start_live_session.py` & `./bin/pkde doctor --json`)**:
    The primary skill agent runs `scripts/start_live_session.py` (or `pkde_bootstrap_session` via MCP / `./bin/pkde dashboard start`), which initializes `.pkde-workspace/` (or a custom `--project <dir>`), writes `.pkde-workspace/active-project.json` so the live server tracks the active workspace, and ensures the background HTTP/SSE server is listening on `127.0.0.1:8765` (loopback default; override with `--host` or `PKDE_DASHBOARD_HOST`). It also runs `./bin/pkde doctor --json` to check local toolchain readiness and external scientific API reachability (`execution_mode`: `full`, `degraded_offline`, or `blocked`).
 2. **Work-Order Dispatch & Subagent Invocation (`./bin/pkde workorder dispatch` or `scripts/dispatch_workorder.py`)**:
-   For multi-domain tasks, the `Science Program Lead` creates a tracked Work Order (`WO-001`, `WO-002`, ...), freezes a context snapshot (`CTX-*`), acquires a resource lease, and invokes the matching specialist subagent (`pkde-<role-name>`) in the agent harness. After the specialist completes its report, `./bin/pkde workorder validate-and-gate` (or `pkde_validate_and_gate`) runs the 10-check validation gate.
+   For multi-domain tasks, the `Science Program Lead` creates a tracked Work Order (`WO-001`, `WO-002`, ...), freezes a context snapshot (`WO-001-r1.json`), acquires a resource lease, and invokes the matching specialist subagent (`pkde-<role-name>`) in the agent harness. After the specialist completes its report, `./bin/pkde workorder validate-and-gate` (or `pkde_validate_and_gate`) runs the 10-check validation gate.
 3. **Deterministic Two-Phase CLI Execution (`./bin/pkde` -> `.venv` + `tools/pkde/` & `tools/bin/arch/`)**:
    Each specialist subagent executes `./bin/pkde <domain> <phase1-cmd>` followed immediately by `./bin/pkde <domain> analyze`. The `./bin/pkde` and `./bin/env.sh` wrappers prefer `$PKDE_ROOT/.venv/bin/python` with hermetic `PYTHONPATH` isolation (`$PKDE_ROOT:$PKDE_ROOT/tools:$PKDE_ROOT/tools/vendor/hypex`) and dispatch to `tools/pkde/cli.py` and `tools/pkde/commands/<domain>.py`. For hypothesis tournaments, `bin/hypex` and `bin/elo` detect the host OS and CPU architecture (`uname -s` / `uname -m`) and execute the corresponding prebuilt static binary in `tools/bin/arch/{darwin-arm64,darwin-amd64,linux-amd64,linux-arm64}/`.
 4. **Zero-Overhead Passive Telemetry Capture (`tools/pkde/common.py` & `tools/pkde/commands/dashboard.py`)**:
@@ -287,18 +287,18 @@ By default, all runtime state and scientific outputs are stored in `.pkde-worksp
 |   '-- control/
 |       |-- events.ndjson                        # Append-only chronological telemetry log (prompts, WOs, runs, CLI tools, messages)
 |       |-- dashboard-server.json                # Runtime HTTP/SSE server PID, host (127.0.0.1), port (8765), and URL state (gitignored)
-|       |-- work-orders/                         # YAML records for dispatched Work Orders (WO-001.yaml, ...)
-|       |-- runs/                                # Execution run records and retry lineage (RUN-001.yaml, ...)
-|       |-- contexts/                            # Frozen input context snapshots (CTX-001.json, ...)
+|       |-- work-orders/                         # JSON records for dispatched Work Orders (WO-001-r1.json, ...)
+|       |-- runs/                                # Execution run records and retry lineage (RUN-001.json, ...)
+|       |-- contexts/                            # Frozen input context snapshots (WO-001-r1.json, ...)
 |       |-- leases/                              # Active/released write-path resource locks
-|       |-- validations/                         # 10-check mechanical validation scorecards (WO-001.json, ...)
+|       |-- validations/                         # 10-check mechanical validation scorecards (WO-001-r1.json, ...)
 |       |-- concepts/                            # Control-plane Stage 0-1 therapeutic concept records
 |       |-- assessments/                         # Control-plane domain assessment records
 |       |-- decisions/                           # Control-plane gate decision records
 |       '-- snapshots/                           # Frozen gate policy snapshots
 |-- raw/                                         # LAYER 0: Machine-generated raw data + cryptographic sidecars
-|   |-- genetics/                                # e.g., EGFR.gnomad-constraint.json + .meta.json + .analysis.json
-|   |-- expression/                              # e.g., EGFR.tissue.json + .meta.json + .analysis.json
+|   |-- genomics/                                # e.g., EGFR.gnomad-constraint.json + .meta.json + .analysis.json
+|   |-- expression/                              # e.g., <ensembl_id>.tissue.json + .meta.json + .analysis.json
 |   |-- structures/                              # e.g., AF-P00533-F1-model_v4.cif, .pae.json, .pockets.json + sidecars
 |   |-- compounds/                               # e.g., erlotinib.descriptors.json, .3d.sdf, .brics.json + sidecars
 |   |-- admet/                                   # e.g., erlotinib.predict.json + .meta.json + .analysis.json
@@ -595,7 +595,7 @@ Every workflow executed by `pkde-agent-plugin` enforces four scientific integrit
 
 1. **Two-Phase Execution Invariant**: Every domain data acquisition or computation command (Phase 1: `fetch`, `search`, `run`, `compute`, `predict`) must be followed immediately by its corresponding offline interpretation command (Phase 2: `analyze`) before running any other tool.
 2. **Cryptographic Layer 0 Provenance**: Files in `raw/` are never hand-crafted. Every Layer 0 artifact is generated by `./bin/pkde` alongside a `.meta.json` SHA-256 provenance sidecar and a `.analysis.json` thresholded interpretation record.
-3. **Mandatory Relays & Inline Source Citations**: Every code in `mandatory_relays` from `.analysis.json` must be surfaced verbatim in Layer 1 Markdown reports (`**Relay: \`<code>\`**`), and every quantitative claim must cite its Layer 0 JSON path (`{source: raw/<category>/<file>#$.path}`).
+3. **Mandatory Relays & Inline Source Citations**: Every code in `mandatory_relays` from `.analysis.json` must be surfaced verbatim in Layer 1 Markdown reports (`**Relay: \`<code>\`**`), and every quantitative claim must cite its Layer 0 JSON path (`{source: raw/<category>/<file> $.path}`).
 4. **Unified Dashboard Synchronization**: After completing a scientific query or Work Order cycle, `./bin/pkde dashboard build --standalone` (or `pkde_render_dashboard`) updates `dashboard.html` so the multi-agent lineage graph, validation scorecard, and 20 scientific studios reflect the current workspace state.
 
 ---
@@ -632,11 +632,11 @@ source ./bin/env.sh
 
 # Target genetics (gnomAD v4 constraint + Open Targets + ClinVar)
 ./bin/pkde --project .pkde-workspace genetics fetch EGFR
-./bin/pkde --project .pkde-workspace genetics analyze raw/genetics/EGFR.gnomad-constraint.json
+./bin/pkde --project .pkde-workspace genetics analyze EGFR
 
 # Tissue RNA expression specificity (Human Protein Atlas)
 ./bin/pkde --project .pkde-workspace expression fetch EGFR
-./bin/pkde --project .pkde-workspace expression analyze raw/expression/EGFR.tissue.json
+./bin/pkde --project .pkde-workspace expression analyze EGFR
 
 # Protein structure confidence & PAE domains (AlphaFold DB)
 ./bin/pkde --project .pkde-workspace alphafold fetch P00533
@@ -648,15 +648,15 @@ source ./bin/env.sh
 
 # Compound descriptors & structural alerts (RDKit)
 ./bin/pkde --project .pkde-workspace compound profile "COCCOc1cc2ncnc(Nc3cccc(C#C)c3)c2cc1OCCOC" --name erlotinib
-./bin/pkde --project .pkde-workspace compound analyze raw/compounds/erlotinib.descriptors.json
+./bin/pkde --project .pkde-workspace compound analyze --name erlotinib
 
 # Rule-based ADMET endpoint classification
 ./bin/pkde --project .pkde-workspace admet predict "COCCOc1cc2ncnc(Nc3cccc(C#C)c3)c2cc1OCCOC" --name erlotinib
-./bin/pkde --project .pkde-workspace admet analyze raw/admet/erlotinib.predict.json
+./bin/pkde --project .pkde-workspace admet analyze "COCCOc1cc2ncnc(Nc3cccc(C#C)c3)c2cc1OCCOC" --name erlotinib
 
 # Atomic Work Order dispatch and 10-check mechanical validation gate
-./bin/pkde --project .pkde-workspace workorder dispatch --spec-file spec.yaml --json
-./bin/pkde --project .pkde-workspace workorder validate-and-gate WO-001 --run RUN-001 --json
+./bin/pkde --project .pkde-workspace workorder dispatch --spec spec.yaml --json
+./bin/pkde --project .pkde-workspace workorder validate-and-gate WO-001 --run-id RUN-001 --json
 ./bin/pkde --project .pkde-workspace dashboard build --standalone
 ```
 

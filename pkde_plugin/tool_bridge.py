@@ -21,12 +21,21 @@ Provides the 4 core orchestration and execution primitives:
 
 from __future__ import annotations
 
+import contextlib
+try:
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None  # type: ignore[assignment]
 import importlib.util
 import json
+import math
 import os
+import re
 import shlex
 import subprocess
 import sys
+import threading
+from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -62,7 +71,15 @@ def _utc_now() -> str:
 def _resolve_pkde_python() -> str:
     """Return the best Python interpreter for invoking pkde.cli."""
     env_py = os.environ.get("PKDE_PYTHON", "").strip()
-    if env_py and Path(env_py).is_file() and os.access(env_py, os.X_OK):
+    if env_py:
+        try:
+            is_valid = Path(env_py).is_file() and os.access(env_py, os.X_OK)
+        except OSError:
+            is_valid = False
+        if not is_valid:
+            raise RuntimeError(
+                f"PKDE_PYTHON points to an invalid or non-executable path: {env_py!r}"
+            )
         return env_py
     if importlib.util.find_spec("click") is not None:
         return sys.executable
@@ -76,11 +93,15 @@ def _resolve_pkde_python() -> str:
 
 
 def _resolve_active_pointer_workspace() -> Path | None:
+    if os.environ.get("PKDE_DISABLE_ACTIVE_POINTER") == "1":
+        return None
     ptr = REPO_ROOT / ".pkde-workspace" / "active-project.json"
     if not ptr.is_file():
         return None
     try:
         data = json.loads(ptr.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
         raw_ptr = str(data.get("project_root", "")).strip()
         if not raw_ptr or raw_ptr == ".":
             return None
@@ -90,7 +111,8 @@ def _resolve_active_pointer_workspace() -> Path | None:
             if cand_path.is_absolute()
             else (REPO_ROOT / cand_path).resolve()
         )
-        if cand != REPO_ROOT and (cand / ".pkde").is_dir():
+        resolved_repo = REPO_ROOT.resolve()
+        if cand != resolved_repo and cand.is_relative_to(resolved_repo) and (cand / ".pkde").is_dir():
             return cand
     except Exception:
         pass
@@ -127,6 +149,13 @@ def resolve_project_root(project_dir: str | Path | None = None) -> Path:
 
 
 _SPEC_SEQ = 0
+_LEASE_THREAD_LOCK = threading.Lock()
+_ATTRIBUTION_ENV_VARS = (
+    "PKDE_WORK_ORDER_ID",
+    "PKDE_RUN_ID",
+    "PKDE_AGENT_ROLE",
+    "PKDE_AGENT_SLUG",
+)
 
 
 def _build_env(
@@ -140,14 +169,20 @@ def _build_env(
     """Construct portable, hermetic environment variables for bin/env.sh."""
     env = os.environ.copy()
     env["PKDE_ROOT"] = str(REPO_ROOT)
+    env["PKDE_TOOLS_HOME"] = str(TOOLS_DIR)
     env["PKDE_PROJECT"] = str(project_root)
     env["PKDE_ENV_SOURCE"] = str(TOOLS_DIR / "ENV_VERSION")
+    # Clear stale inherited provenance attribution before applying explicit args.
+    for attr_var in _ATTRIBUTION_ENV_VARS:
+        env.pop(attr_var, None)
     if work_order_id:
         env["PKDE_WORK_ORDER_ID"] = str(work_order_id)
     if run_id:
         env["PKDE_RUN_ID"] = str(run_id)
     if agent_role:
-        clean_role = str(agent_role).removeprefix("pkde-")
+        clean_role = str(agent_role).strip()
+        if clean_role.lower().startswith("pkde-"):
+            clean_role = clean_role[len("pkde-"):]
         env["PKDE_AGENT_ROLE"] = clean_role
         if not agent_slug and work_order_id:
             agent_slug = f"pkde-{clean_role}-{str(work_order_id).lower()}"
@@ -167,9 +202,9 @@ def _build_env(
     env["PYTHONPATH"] = os.pathsep.join(py_paths)
 
     bin_paths = [str(REPO_ROOT / "bin")]
-    venv_bin = REPO_ROOT / ".venv" / "bin"
-    if venv_bin.is_dir():
-        bin_paths.append(str(venv_bin))
+    for venv_dir in (REPO_ROOT / ".venv" / "bin", REPO_ROOT / ".venv" / "Scripts"):
+        if venv_dir.is_dir():
+            bin_paths.append(str(venv_dir))
     existing_path = env.get("PATH", "")
     if existing_path:
         bin_paths.append(existing_path)
@@ -219,7 +254,40 @@ def pkde_exec(
     agent_slug: str | None = None,
 ) -> dict[str, Any]:
     """Execute a ``pkde`` CLI command and return structured JSON output."""
-    project_root = resolve_project_root(project_dir)
+    if isinstance(command, (list, tuple)):
+        tokens = [str(x) for x in command]
+    else:
+        try:
+            tokens = shlex.split(str(command).strip())
+        except ValueError as exc:
+            project_root = resolve_project_root(project_dir)
+            return {
+                "ok": False,
+                "exit_code": 2,
+                "error": f"Invalid command syntax: {exc}",
+                "project_dir": str(project_root),
+            }
+    if tokens and tokens[0] in ("pkde", "./bin/pkde", "bin/pkde"):
+        tokens = tokens[1:]
+
+    # Reconcile any leading root --project option so cwd, PKDE_PROJECT,
+    # dashboard_html, and subcommand guards operate on the exact target workspace.
+    token_project: str | None = None
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "--project" and idx + 1 < len(tokens):
+            token_project = tokens[idx + 1]
+            idx += 2
+            continue
+        if tok.startswith("--project=") and len(tok) > len("--project="):
+            token_project = tok.split("=", 1)[1]
+            idx += 1
+            continue
+        break
+    tokens = tokens[idx:]
+
+    project_root = resolve_project_root(token_project if token_project is not None else project_dir)
     env = _build_env(
         project_root,
         work_order_id=work_order_id,
@@ -227,13 +295,6 @@ def pkde_exec(
         run_id=run_id,
         agent_slug=agent_slug,
     )
-
-    if isinstance(command, (list, tuple)):
-        tokens = [str(x) for x in command]
-    else:
-        tokens = shlex.split(str(command).strip())
-    if tokens and tokens[0] in ("pkde", "./bin/pkde", "bin/pkde"):
-        tokens = tokens[1:]
 
     if not tokens:
         return {
@@ -247,8 +308,34 @@ def pkde_exec(
     if len(tokens) >= 2 and tokens[0] == "dashboard" and tokens[1] == "serve":
         tokens = ["dashboard", "start", *tokens[2:]]
 
-    py_exe = _resolve_pkde_python()
-    timeout_sec = float(os.environ.get("PKDE_EXEC_TIMEOUT", "180"))
+    try:
+        py_exe = _resolve_pkde_python()
+    except RuntimeError as exc:
+        return {
+            "ok": False,
+            "exit_code": 2,
+            "error": str(exc),
+            "project_dir": str(project_root),
+        }
+
+    raw_timeout = os.environ.get("PKDE_EXEC_TIMEOUT", "180").strip()
+    try:
+        timeout_sec = float(raw_timeout)
+    except ValueError:
+        return {
+            "ok": False,
+            "exit_code": 2,
+            "error": f"Invalid PKDE_EXEC_TIMEOUT: {raw_timeout!r} (must be a positive number)",
+            "project_dir": str(project_root),
+        }
+    if not math.isfinite(timeout_sec) or timeout_sec <= 0:
+        return {
+            "ok": False,
+            "exit_code": 2,
+            "error": f"Invalid PKDE_EXEC_TIMEOUT: {raw_timeout!r} (must be a finite positive number)",
+            "project_dir": str(project_root),
+        }
+
     cmd = [py_exe, "-m", "pkde.cli", "--project", str(project_root), *tokens]
     try:
         proc = subprocess.run(
@@ -258,6 +345,8 @@ def pkde_exec(
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
             timeout=timeout_sec,
         )
@@ -394,15 +483,28 @@ class _ControlPlaneError(RuntimeError):
 
 def _resolve_role(spec: dict[str, Any]) -> str | None:
     raw = spec.get("requested_role") or spec.get("role") or spec.get("assigned_role")
-    if raw is None:
+    if not isinstance(raw, str):
         return None
-    role = str(raw).strip()
-    return role.removeprefix("pkde-") if role else None
+    role = raw.strip().lower()
+    if role.startswith("pkde-"):
+        role = role[len("pkde-"):]
+    return role or None
+
+
+def _has_valid_layer0_entry(val: Any) -> bool:
+    if isinstance(val, list):
+        return any(
+            (isinstance(x, str) and bool(x.strip())) or (isinstance(x, dict) and bool(x))
+            for x in val
+        )
+    if isinstance(val, str):
+        return bool(val.strip())
+    return False
 
 
 def _layer0_declared(deliverables: dict[str, Any]) -> bool:
     return any(
-        deliverables.get(k)
+        _has_valid_layer0_entry(deliverables.get(k))
         for k in (
             "layer_0",
             "layer_0_classes",
@@ -454,15 +556,44 @@ def _normalize_workorder_spec(
         )
 
     raw_stage = spec.get("stage", 1)
-    if isinstance(raw_stage, str):
-        digits = "".join(ch for ch in raw_stage if ch.isdigit())
-        stage = int(digits) if digits else 1
+    stage = 1
+    if isinstance(raw_stage, bool) or raw_stage is None:
+        errors.append(f"stage must be an integer (got {raw_stage!r})")
+    elif isinstance(raw_stage, int):
+        stage = raw_stage
+    elif isinstance(raw_stage, str):
+        m_stage = re.fullmatch(r"(?:stage\s*)?(\d+)", raw_stage.strip(), re.IGNORECASE)
+        if m_stage:
+            stage = int(m_stage.group(1))
+        else:
+            errors.append(f"stage must be an integer or 'Stage N' (got {raw_stage!r})")
     else:
-        stage = int(raw_stage)
-    cycle = int(spec.get("cycle", 1))
+        errors.append(f"stage must be an integer (got {type(raw_stage).__name__})")
+
+    raw_cycle = spec.get("cycle", 1)
+    cycle = 1
+    if isinstance(raw_cycle, bool) or raw_cycle is None:
+        errors.append(f"cycle must be a positive integer (got {raw_cycle!r})")
+    elif isinstance(raw_cycle, int):
+        cycle = raw_cycle
+    elif isinstance(raw_cycle, str) and raw_cycle.strip().isdigit():
+        cycle = int(raw_cycle.strip())
+    else:
+        errors.append(f"cycle must be a positive integer (got {raw_cycle!r})")
+    if cycle < 1:
+        errors.append(f"cycle must be >= 1 (got {cycle})")
+        if not strict:
+            cycle = 1
+
+    raw_rc = spec.get("resource_class", "standard")
+    resource_class = raw_rc.strip() if isinstance(raw_rc, str) else ""
+    if not resource_class or not controlstore._SAFE_IDENTIFIER_RE.match(resource_class):
+        errors.append("resource_class must match ^[A-Za-z0-9_-]+$")
+        if not strict:
+            resource_class = "standard"
 
     raw_question = spec.get("decision_question")
-    decision_question = str(raw_question).strip() if raw_question is not None else ""
+    decision_question = raw_question.strip() if isinstance(raw_question, str) else ""
     if not decision_question:
         errors.append("decision_question is required and must be non-empty")
 
@@ -473,8 +604,16 @@ def _normalize_workorder_spec(
             "and layer_0_classes (or set synthesis_only: true for synthesis/review work orders)"
         )
     elif isinstance(raw_deliverables, list):
-        l1 = [p for p in raw_deliverables if str(p).startswith("findings/")]
-        l0 = [p for p in raw_deliverables if str(p).startswith("raw/")]
+        l1 = [
+            p.strip()
+            for p in raw_deliverables
+            if isinstance(p, str) and p.strip().startswith("findings/") and len(p.strip()) > len("findings/")
+        ]
+        l0 = [
+            p.strip()
+            for p in raw_deliverables
+            if isinstance(p, str) and p.strip().startswith("raw/") and len(p.strip()) > len("raw/")
+        ]
         if not l1:
             errors.append("deliverables must include at least one findings/<...>.md Layer 1 report")
         if not l0:
@@ -483,8 +622,11 @@ def _normalize_workorder_spec(
                 "(list form cannot declare synthesis_only; use the mapping form)"
             )
     elif isinstance(raw_deliverables, dict):
-        if not raw_deliverables.get("layer_1"):
-            errors.append("deliverables.layer_1 must list at least one findings report path")
+        raw_l1 = raw_deliverables.get("layer_1")
+        if not isinstance(raw_l1, list) or not raw_l1 or not all(
+            isinstance(item, str) and bool(item.strip()) for item in raw_l1
+        ):
+            errors.append("deliverables.layer_1 must be a non-empty list of findings report paths")
         if not _layer0_declared(raw_deliverables) and raw_deliverables.get("synthesis_only") is not True:
             errors.append(
                 "deliverables must declare layer_0_classes (Layer 0 evidence) "
@@ -494,6 +636,19 @@ def _normalize_workorder_spec(
         errors.append(
             f"deliverables must be a mapping or list, got {type(raw_deliverables).__name__}"
         )
+
+    raw_deps = spec.get("dependencies")
+    if raw_deps is None:
+        raw_deps = spec.get("depends_on")
+    if raw_deps is None:
+        deps_list: list[str] = []
+    elif isinstance(raw_deps, list):
+        if not all(isinstance(d, str) and bool(d.strip()) for d in raw_deps):
+            errors.append("dependencies entries must be non-empty strings")
+        deps_list = [d.strip() for d in raw_deps if isinstance(d, str) and d.strip()]
+    else:
+        errors.append(f"dependencies must be a list of strings, got {type(raw_deps).__name__}")
+        deps_list = [raw_deps.strip()] if isinstance(raw_deps, str) and raw_deps.strip() else []
 
     if strict and errors:
         raise WorkOrderSpecError(errors)
@@ -506,16 +661,17 @@ def _normalize_workorder_spec(
     if isinstance(raw_context, str):
         context = {"content": raw_context, "artifact_links": []}
     elif isinstance(raw_context, dict):
+        raw_links = raw_context.get("artifact_links", [])
         context = {
             "content": str(raw_context.get("content", decision_question)),
-            "artifact_links": list(raw_context.get("artifact_links", [])),
+            "artifact_links": list(raw_links) if isinstance(raw_links, list) else [],
         }
     else:
         context = {"content": decision_question, "artifact_links": []}
 
     if isinstance(raw_deliverables, list):
-        l0_paths = [str(p) for p in raw_deliverables if str(p).startswith("raw/")]
-        l1_paths = [str(p) for p in raw_deliverables if str(p).startswith("findings/")]
+        l0_paths = [str(p).strip() for p in raw_deliverables if isinstance(p, str) and p.strip().startswith("raw/")]
+        l1_paths = [str(p).strip() for p in raw_deliverables if isinstance(p, str) and p.strip().startswith("findings/")]
         l0_classes: list[str] = []
         for p in l0_paths:
             parts = Path(p).parts
@@ -528,6 +684,10 @@ def _normalize_workorder_spec(
         }
     elif isinstance(raw_deliverables, dict):
         deliverables = dict(raw_deliverables)
+        if isinstance(deliverables.get("layer_1"), list):
+            deliverables["layer_1"] = [
+                item.strip() for item in deliverables["layer_1"] if isinstance(item, str) and item.strip()
+            ]
     else:
         # Only reachable with strict=False on a legacy committed record;
         # the validator's deliverables_schema check will flag it.
@@ -541,15 +701,13 @@ def _normalize_workorder_spec(
     else:
         capabilities = []
 
-    raw_deps = spec.get("dependencies") or spec.get("depends_on") or []
-
     return {
         "decision_question": decision_question,
         "requested_role": role,
         "stage": stage,
         "cycle": cycle,
         "context": context,
-        "dependencies": list(raw_deps),
+        "dependencies": deps_list,
         "capabilities": capabilities,
         "deliverables": deliverables,
         "acceptance_criteria": spec.get(
@@ -568,7 +726,7 @@ def _normalize_workorder_spec(
             },
         ),
         "priority": spec.get("priority", "normal"),
-        "resource_class": spec.get("resource_class", "standard"),
+        "resource_class": resource_class,
         "report_to": spec.get("report_to", "discovery-lead"),
         **(
             {"liability_justification": spec["liability_justification"]}
@@ -598,6 +756,24 @@ def _parse_utc(ts: str) -> datetime | None:
         return None
 
 
+@contextlib.contextmanager
+def _lease_lock(project_root: Path, resource_class: str) -> Iterator[None]:
+    """Serialize lease check-and-write operations across threads and processes."""
+    leases_dir = project_root / ".pkde" / "control" / "leases"
+    leases_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = leases_dir / f".{resource_class}.lock"
+    with _LEASE_THREAD_LOCK:
+        if fcntl is None:
+            yield
+            return
+        with lock_path.open("a+", encoding="utf-8") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
 def _expire_lease_if_stale(
     project_root: Path,
     lease_path: Path,
@@ -614,7 +790,7 @@ def _expire_lease_if_stale(
         return False
     lease["state"] = "expired"
     lease["expired_at"] = _utc_now()
-    lease_path.write_text(json.dumps(lease, indent=2) + "\n", encoding="utf-8")
+    controlstore._atomic_write_text(lease_path, json.dumps(lease, indent=2) + "\n")
     controlstore.append_event(
         project_root,
         {
@@ -643,7 +819,7 @@ def _is_resource_lease_busy(
     """
     if not resource_class or resource_class == "standard":
         return False, None
-    lease_candidate = project_root / ".pkde" / "control" / "leases" / f"{resource_class}.json"
+    lease_candidate = controlstore._record_path(project_root, "lease", resource_class)
     if not lease_candidate.is_file():
         return False, None
     try:
@@ -673,51 +849,49 @@ def _acquire_resource_lease(
     run_id: str,
     role: str,
 ) -> tuple[bool, Path | None, dict[str, Any] | None]:
-    """Acquire a resource lease in .pkde/control/leases/<resource_class>.json."""
+    """Acquire a resource lease atomically in .pkde/control/leases/<resource_class>.json."""
     if not resource_class or resource_class == "standard":
         return True, None, None
 
-    leases_dir = project_root / ".pkde" / "control" / "leases"
-    leases_dir.mkdir(parents=True, exist_ok=True)
-    lease_path = leases_dir / f"{resource_class}.json"
+    lease_path = controlstore._record_path(project_root, "lease", resource_class)
+    with _lease_lock(project_root, resource_class):
+        busy, existing = _is_resource_lease_busy(project_root, resource_class, exclude_wo_id=wo_id)
+        if busy:
+            return False, lease_path, existing
 
-    busy, existing = _is_resource_lease_busy(project_root, resource_class, exclude_wo_id=wo_id)
-    if busy:
-        return False, lease_path, existing
-
-    ttl = _lease_ttl_minutes()
-    now_dt = datetime.now(timezone.utc)
-    granted_at = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-    expires_at = (now_dt + timedelta(minutes=ttl)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    lease_record = {
-        "resource": resource_class,
-        "resource_class": resource_class,
-        "state": "held",
-        "work_order_id": wo_id,
-        "holder_wo_id": wo_id,
-        "work_order_revision": revision,
-        "run_id": run_id,
-        "holder_run_id": run_id,
-        "holder_agent": f"pkde-{role}",
-        "granted_at": granted_at,
-        "acquired_at": granted_at,
-        "ttl_minutes": ttl,
-        "expires_at": expires_at,
-        "extensions": 0,
-    }
-    lease_path = controlstore.write_record(
-        project_root, "lease", resource_class, lease_record
-    )
-    controlstore.append_event(
-        project_root,
-        {
-            "type": "lease.acquired",
-            "subject_id": resource_class,
-            "actor": wo_id,
-            "detail": {"run_id": run_id, "resource_class": resource_class, "expires_at": expires_at},
-        },
-    )
-    return True, lease_path, lease_record
+        ttl = _lease_ttl_minutes()
+        now_dt = datetime.now(timezone.utc)
+        granted_at = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        expires_at = (now_dt + timedelta(minutes=ttl)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        lease_record = {
+            "resource": resource_class,
+            "resource_class": resource_class,
+            "state": "held",
+            "work_order_id": wo_id,
+            "holder_wo_id": wo_id,
+            "work_order_revision": revision,
+            "run_id": run_id,
+            "holder_run_id": run_id,
+            "holder_agent": f"pkde-{role}",
+            "granted_at": granted_at,
+            "acquired_at": granted_at,
+            "ttl_minutes": ttl,
+            "expires_at": expires_at,
+            "extensions": 0,
+        }
+        lease_path = controlstore.write_record(
+            project_root, "lease", resource_class, lease_record
+        )
+        controlstore.append_event(
+            project_root,
+            {
+                "type": "lease.acquired",
+                "subject_id": resource_class,
+                "actor": wo_id,
+                "detail": {"run_id": run_id, "resource_class": resource_class, "expires_at": expires_at},
+            },
+        )
+        return True, lease_path, lease_record
 
 
 def _renew_resource_leases_for_wo(project_root: Path, wo_id: str) -> list[dict[str, Any]]:
@@ -727,17 +901,27 @@ def _renew_resource_leases_for_wo(project_root: Path, wo_id: str) -> list[dict[s
     if not leases_dir.is_dir():
         return renewed
     for lease_file in sorted(leases_dir.glob("*.json")):
-        data = json.loads(lease_file.read_text(encoding="utf-8"))
+        try:
+            data = json.loads(lease_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
         if not isinstance(data, dict) or data.get("state") not in ("held", "active"):
             continue
         if (data.get("work_order_id") or data.get("holder_wo_id")) != wo_id:
             continue
-        ttl = int(data.get("ttl_minutes") or _lease_ttl_minutes())
-        data["expires_at"] = (
-            datetime.now(timezone.utc) + timedelta(minutes=ttl)
-        ).strftime("%Y-%m-%dT%H:%M:%SZ")
-        data["extensions"] = int(data.get("extensions", 0)) + 1
-        lease_file.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        rc = str(data.get("resource") or data.get("resource_class") or lease_file.stem)
+        try:
+            ttl = int(data.get("ttl_minutes") or _lease_ttl_minutes())
+            if ttl < 1:
+                ttl = _lease_ttl_minutes()
+        except (TypeError, ValueError):
+            ttl = _lease_ttl_minutes()
+        with _lease_lock(project_root, rc if controlstore._SAFE_IDENTIFIER_RE.match(rc) else lease_file.stem):
+            data["expires_at"] = (
+                datetime.now(timezone.utc) + timedelta(minutes=ttl)
+            ).strftime("%Y-%m-%dT%H:%M:%SZ")
+            data["extensions"] = int(data.get("extensions", 0)) + 1
+            controlstore._atomic_write_text(lease_file, json.dumps(data, indent=2) + "\n")
         controlstore.append_event(
             project_root,
             {
@@ -772,9 +956,10 @@ def _release_resource_leases_for_wo(project_root: Path, wo_id: str) -> list[str]
         holder = data.get("work_order_id") or data.get("holder_wo_id") if isinstance(data, dict) else None
         if isinstance(data, dict) and holder == wo_id and data.get("state") in ("held", "active"):
             rc = str(data.get("resource") or data.get("resource_class") or lease_file.stem)
-            data["state"] = "released"
-            data["released_at"] = _utc_now()
-            lease_file.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+            with _lease_lock(project_root, rc if controlstore._SAFE_IDENTIFIER_RE.match(rc) else lease_file.stem):
+                data["state"] = "released"
+                data["released_at"] = _utc_now()
+                controlstore._atomic_write_text(lease_file, json.dumps(data, indent=2) + "\n")
             released.append(rc)
             controlstore.append_event(
                 project_root,
@@ -1381,7 +1566,14 @@ def pkde_manage_cohort(
       (or all ready-to-validate) work orders in the cohort and auto-advance the next wave.
     """
     project_root = resolve_project_root(project_dir)
-    act = str(action or "status").strip().lower()
+    act = (action if isinstance(action, str) else str(action or "")).strip().lower()
+    valid_actions = {"status", "bind_subagent", "advance_wave", "validate_cohort", "renew_lease"}
+    if act not in valid_actions:
+        return {
+            "ok": False,
+            "status": "INVALID_ACTION",
+            "error": f"Unknown cohort action: {action!r} (expected one of {', '.join(sorted(valid_actions))})",
+        }
 
     if work_order_id and not work_order_ids:
         work_order_ids = [work_order_id]
@@ -1662,17 +1854,30 @@ def pkde_validate_and_gate(
     or ``"all"`` active work orders in the cohort.
     """
     clean_id = str(work_order_id or "").strip()
+    if not clean_id:
+        return {
+            "ok": False,
+            "status": "INVALID_WORK_ORDER_ID",
+            "error": "work_order_id is required",
+        }
     if clean_id.lower() == "all" or "," in clean_id:
         wo_list = (
             None
             if clean_id.lower() == "all"
             else [x.strip() for x in clean_id.split(",") if x.strip()]
         )
+        if wo_list is not None and not wo_list:
+            return {
+                "ok": False,
+                "status": "INVALID_WORK_ORDER_ID",
+                "error": "No valid work order IDs provided",
+            }
         return pkde_manage_cohort(
             action="validate_cohort",
             work_order_ids=wo_list,
             project_dir=project_dir,
         )
+    work_order_id = clean_id
 
     project_root = resolve_project_root(project_dir)
 

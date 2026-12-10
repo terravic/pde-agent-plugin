@@ -93,7 +93,7 @@ for prioritization**, not universal scientific vetoes.
 - A molecule with many stereocenters is **flagged with the specific
   concern** -- it is not automatically rejected.
 - The requirement type is `prioritization_heuristic` (informs ordering)
-  or sponsor-specific `hard_constraint` (per #11 policy) -- never an
+  or sponsor-specific `hard_constraint` (per program gate policy) -- never an
   unconditional `scientific_cutoff` that silently kills a concept.
 - Step-count estimates are derived from molecular size, not from
   retrosynthetic analysis.  They are rough ranges, not predictions.
@@ -102,7 +102,7 @@ for prioritization**, not universal scientific vetoes.
 
 A concept with `entity_ref: null` (no physical entity yet) produces
 `not_yet_applicable` for entity-level manufacturing assessments.  This
-is per #75's evidence status semantics:
+follows the evidence status semantics:
 
 - `not_yet_applicable` = cannot be assessed at this stage, with a
   later trigger.
@@ -143,16 +143,16 @@ Manufacturing assessment uses progressive requirements:
 | **4** | Supply and applicable readiness evidence | Placeholder |
 
 Stages 2-4 are defined structurally (evidence types, required inputs)
-so that #11 policy requirements can reference them by evidence_type.
+so that program gate policy requirements can reference them by evidence_type.
 Their actual assessment logic is not implemented because the underlying
 tools do not exist yet.
 
 ### Reassessment
 
-Manufacturing assessment records use the `supersedes` field from #75's
-assessment schema (Section 2.2).  An initial manufacturing concern can be
+Manufacturing assessment records use the `supersedes` field from the
+assessment schema.  An initial manufacturing concern can be
 superseded by a new assessment when new evidence arrives.  This keeps
-manufacturing obstacles eligible for reviewed reassessment under #78.
+manufacturing obstacles eligible for reviewed reassessment.
 
 ### Neither early screen implies GMP or manufacturing clearance
 

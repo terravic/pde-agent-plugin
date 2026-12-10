@@ -287,7 +287,7 @@ Best practices for selecting residues:
   list and rank by drug score instead.
 
 Automating interface-residue derivation from complex structures is a
-tooling gap under consideration (see issue #94).
+tooling gap under consideration.
 
 ### Consequence rules
 

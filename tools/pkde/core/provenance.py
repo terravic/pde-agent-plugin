@@ -1268,14 +1268,11 @@ def write_analysis(
     that is precisely the case where somebody's citation is about to stop
     matching the file it cites.
     """
-    # Compute digest from the original source value (which may be an
-    # absolute path or Path object) before normalising to a relative
-    # string, so the digest resolves against the filesystem as the
-    # caller saw it.
-    source_digest = _source_digest(str(source))
-
-    # Normalise source to a project-relative string.
+    # Normalise source to a project-relative string before hashing so
+    # out-of-project paths are rejected first and bare filenames resolve
+    # under the project root rather than CWD.
     source = _normalize_source(source)
+    source_digest = _source_digest(source)
 
     tc = check_integrity()
     record: dict[str, Any] = {
@@ -1318,6 +1315,11 @@ def write_analysis(
         record["capability_state"] = capability_state
 
     path = Path(path)
+    if not is_safe_to_open(path):
+        raise Refusal(
+            f"refusing to write analysis through symlink: {path}",
+            detail="symlink exploitation guard",
+        )
 
     # Cross-WO protection: refuse overwrite across work orders unless
     # --overwrite-cross-wo is explicitly passed.  When allowed, fire a
@@ -1335,13 +1337,18 @@ def _source_digest(source: str) -> str | None:
     """sha256 of the source artifact, when `source` names a readable file.
 
     `source` is a free-text provenance string on some commands (an
-    accession, an endpoint) and a path on others. Hash it when it is a
-    file and stay quiet when it is not -- a digest invented for a
-    non-file would be worse than no digest.
+    accession, an endpoint) and a path on others. Relative paths resolve
+    against the project root, never CWD. Hash it when it is a regular
+    non-symlink file and stay quiet when it is not.
     """
     try:
         candidate = Path(source)
-        if candidate.is_file():
+        if not candidate.is_absolute():
+            project_root = _get_project_root()
+            if project_root is None:
+                return None
+            candidate = project_root / candidate
+        if candidate.is_file() and is_safe_to_open(candidate):
             return sha256_file(candidate)
     except (OSError, ValueError):
         pass

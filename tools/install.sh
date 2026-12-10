@@ -22,6 +22,10 @@ for arg in "$@"; do
     --binaries-only)
       MODE="binaries-only"
       ;;
+    *)
+      echo "Unknown option: $arg (usage: $0 [--update] [--core-only] [--binaries-only])" >&2
+      exit 2
+      ;;
   esac
 done
 
@@ -52,13 +56,13 @@ if [ "$MODE" != "binaries-only" ]; then
     if command -v uv >/dev/null 2>&1; then
       uv pip install --python "$VENV_DIR/bin/python" -e "${PKDE_ROOT}[science]" pytest pytest-asyncio || exit 3
       if [ -d "$TOOLS_DIR/vendor/hypex/hypothesis-explorer/tools/prox" ]; then
-        uv pip install --python "$VENV_DIR/bin/python" -e "$TOOLS_DIR/vendor/hypex/hypothesis-explorer/tools/prox" || true
+        uv pip install --python "$VENV_DIR/bin/python" -e "$TOOLS_DIR/vendor/hypex/hypothesis-explorer/tools/prox" || exit 3
       fi
     else
       "$VENV_DIR/bin/pip" install --upgrade pip
       "$VENV_DIR/bin/pip" install -e "${PKDE_ROOT}[science]" pytest pytest-asyncio || exit 3
       if [ -d "$TOOLS_DIR/vendor/hypex/hypothesis-explorer/tools/prox" ]; then
-        "$VENV_DIR/bin/pip" install -e "$TOOLS_DIR/vendor/hypex/hypothesis-explorer/tools/prox" || true
+        "$VENV_DIR/bin/pip" install -e "$TOOLS_DIR/vendor/hypex/hypothesis-explorer/tools/prox" || exit 3
       fi
     fi
   fi
@@ -74,6 +78,14 @@ TARGETS=("linux:amd64" "linux:arm64" "darwin:arm64" "darwin:amd64")
 write_multiarch_wrapper() {
   local name="$1"
   local out_bin="$2"
+  local schema_block=""
+  if [ "$name" = "hypex" ]; then
+    schema_block='DEFAULT_SCHEMAS="$ROOT_DIR/tools/vendor/hypex/hypothesis-explorer/schemas"
+if [ -z "${HYPEX_SCHEMA_DIR:-}" ] && [ -d "$DEFAULT_SCHEMAS" ]; then
+  export HYPEX_SCHEMA_DIR="$DEFAULT_SCHEMAS"
+fi
+'
+  fi
   cat > "$out_bin" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
@@ -95,7 +107,7 @@ case "\$ARCH_RAW" in
 esac
 
 NATIVE_BIN="\$ROOT_DIR/tools/bin/arch/\${OS}-\${ARCH}/$name"
-if [ -x "\$NATIVE_BIN" ]; then
+${schema_block}if [ -x "\$NATIVE_BIN" ]; then
   exec "\$NATIVE_BIN" "\$@"
 fi
 
@@ -137,6 +149,7 @@ provision_multiarch_go_tool "elo" "$ELO_SRC"
 echo "==> Provisioning prox CLI at $BIN_DIR/prox"
 cat > "$BIN_DIR/prox" <<'EOF'
 #!/usr/bin/env bash
+set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [ -d "$SCRIPT_DIR/../tools/vendor" ]; then
   ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -144,28 +157,42 @@ else
   ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 fi
 PROX_DIR="$ROOT_DIR/tools/vendor/hypex/hypothesis-explorer/tools/prox"
-PY_BIN="$ROOT_DIR/.venv/bin/python"
-if [ ! -x "$PY_BIN" ]; then
+if [ -n "${PKDE_PYTHON:-}" ] && [ -x "${PKDE_PYTHON}" ]; then
+  PY_BIN="$PKDE_PYTHON"
+elif [ -x "$ROOT_DIR/.venv/bin/python" ]; then
+  PY_BIN="$ROOT_DIR/.venv/bin/python"
+else
   PY_BIN="python3"
 fi
-export PYTHONPATH="$PROX_DIR${PKDE_EXTRA_PYTHONPATH:+:$PKDE_EXTRA_PYTHONPATH}"
-exec "$PY_BIN" -c "import sys; from prox.cli import main; sys.exit(main())" "$@"
+export PYTHONPATH="$PROX_DIR${PKDE_EXTRA_PYTHONPATH:+:$PKDE_EXTRA_PYTHONPATH}${PYTHONPATH:+:$PYTHONPATH}"
+exec "$PY_BIN" -c 'import sys; from prox.cli import main; sys.exit(main(prog_name="prox"))' "$@"
 EOF
 chmod +x "$BIN_DIR/prox"
 cp -f "$BIN_DIR/prox" "$TOOLS_BIN_DIR/prox"
 chmod +x "$TOOLS_BIN_DIR/prox"
 
-# Also copy pkde into tools/bin/pkde so tools_home/bin is self-contained
-if [ -f "$BIN_DIR/pkde" ]; then
-  cp -f "$BIN_DIR/pkde" "$TOOLS_BIN_DIR/pkde"
-  chmod +x "$TOOLS_BIN_DIR/pkde"
+# Provision self-locating pkde wrapper into tools/bin/pkde so tools_home/bin is self-contained
+cat > "$TOOLS_BIN_DIR/pkde" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ -f "$SCRIPT_DIR/env.sh" ]; then
+  source "$SCRIPT_DIR/env.sh"
+elif [ -f "$SCRIPT_DIR/../../bin/env.sh" ]; then
+  source "$SCRIPT_DIR/../../bin/env.sh"
+else
+  echo "pkde: could not locate env.sh relative to $SCRIPT_DIR" >&2
+  exit 127
 fi
+exec "${PKDE_PYTHON:-python3}" -m pkde.cli "$@"
+EOF
+chmod +x "$TOOLS_BIN_DIR/pkde"
 
 # 3. Stamp the environment manifest
 echo "==> Stamping PkDE environment manifest (ENV_VERSION)..."
 (
   source "$BIN_DIR/env.sh"
-  "$BIN_DIR/pkde" env stamp --note "provisioned via tools/install.sh ($MODE)" >/dev/null 2>&1 || true
+  "$BIN_DIR/pkde" env stamp --note "provisioned via tools/install.sh ($MODE)"
 )
 
 echo "==> PkDE Provisioner complete!"

@@ -6,6 +6,7 @@
       "cwd": ".",
       "env": {
         "PKDE_ROOT": ".",
+        "PYTHONNOUSERSITE": "1",
         "PYTHONPATH": ".:./tools:./tools/vendor/hypex"
       }
     }

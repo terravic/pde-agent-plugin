@@ -24,7 +24,7 @@ import click
 from ..common import emitter, output_options
 from ..core import envstamp
 from ..core.env import tools_home
-from ..core.errors import ArtifactError
+from ..core.errors import ArtifactError, UsageError
 from ..core.paths import is_safe_to_open, sanitize_slug
 
 #: Diff lines shown on the human path. The rest go to the JSON payload
@@ -265,7 +265,15 @@ def diff(before: str, after: str, as_json: bool, quiet: bool) -> None:
     def resolve(token: str) -> str:
         if token == "current":
             return state.live
-        safe_token = sanitize_slug(token)
+        try:
+            safe_token = sanitize_slug(token)
+        except ValueError as exc:
+            raise UsageError(
+                f"invalid environment version token: {token!r}",
+                detail=str(exc),
+                remedy="pass a full sha256:... value from a sidecar, an unambiguous "
+                "prefix of one, or `current`",
+            ) from exc
         text = envstamp.archived(home, safe_token)
         if text is None:
             raise ArtifactError(

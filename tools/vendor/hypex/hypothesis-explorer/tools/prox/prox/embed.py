@@ -31,10 +31,15 @@ def load_hypotheses(run_dir: Path) -> list[dict[str, Any]]:
             log.warning("Skipping symlink hypothesis file %s", path.name)
             continue
         try:
-            with open(path) as fh:
-                hypotheses.append(json.load(fh))
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
         except (json.JSONDecodeError, OSError) as exc:
             log.warning("Skipping malformed hypothesis file %s: %s", path.name, exc)
+            continue
+        if not isinstance(data, dict) or not isinstance(data.get("id"), str) or not data["id"].strip():
+            log.warning("Skipping invalid hypothesis file %s (expected JSON object with string 'id')", path.name)
+            continue
+        hypotheses.append(data)
     return hypotheses
 
 
@@ -45,7 +50,7 @@ def extract_text(hyp: dict[str, Any]) -> str:
         hyp.get("statement", ""),
         hyp.get("mechanism", ""),
     ]
-    return " ".join(p for p in parts if p)
+    return " ".join(p for p in parts if isinstance(p, str) and p)
 
 
 def embed_tfidf(

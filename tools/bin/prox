@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [ -d "$SCRIPT_DIR/../tools/vendor" ]; then
   ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -6,9 +7,16 @@ else
   ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 fi
 PROX_DIR="$ROOT_DIR/tools/vendor/hypex/hypothesis-explorer/tools/prox"
-PY_BIN="$ROOT_DIR/.venv/bin/python"
-if [ ! -x "$PY_BIN" ]; then
+if [ -n "${PKDE_PYTHON:-}" ]; then
+  if [ ! -f "${PKDE_PYTHON}" ] || [ ! -x "${PKDE_PYTHON}" ]; then
+    echo "prox: PKDE_PYTHON points to an invalid or non-executable path: ${PKDE_PYTHON}" >&2
+    exit 1
+  fi
+  PY_BIN="$PKDE_PYTHON"
+elif [ -x "$ROOT_DIR/.venv/bin/python" ]; then
+  PY_BIN="$ROOT_DIR/.venv/bin/python"
+else
   PY_BIN="python3"
 fi
-export PYTHONPATH="$PROX_DIR${PKDE_EXTRA_PYTHONPATH:+:$PKDE_EXTRA_PYTHONPATH}"
-exec "$PY_BIN" -c "import sys; from prox.cli import main; sys.exit(main())" "$@"
+export PYTHONPATH="$PROX_DIR${PKDE_EXTRA_PYTHONPATH:+:$PKDE_EXTRA_PYTHONPATH}${PYTHONPATH:+:$PYTHONPATH}"
+exec "$PY_BIN" -c 'import sys; from prox.cli import main; sys.exit(main(prog_name="prox"))' "$@"

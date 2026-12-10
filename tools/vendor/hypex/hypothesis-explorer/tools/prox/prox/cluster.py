@@ -16,14 +16,18 @@ def _louvain_partition(G: nx.Graph) -> dict[str, int]:
     # python-louvain exposes itself as ``community``
     import community as community_louvain  # type: ignore[import-untyped]
 
-    return community_louvain.best_partition(G)
+    return community_louvain.best_partition(G, random_state=42)
 
 
 def _connected_components_partition(G: nx.Graph) -> dict[str, int]:
-    """Fallback: assign each connected component a community label."""
+    """Fallback: assign each connected component a deterministic community label."""
     partition: dict[str, int] = {}
-    for idx, comp in enumerate(nx.connected_components(G)):
-        for node in comp:
+    components = sorted(
+        nx.connected_components(G),
+        key=lambda comp: (min(comp), len(comp)),
+    )
+    for idx, comp in enumerate(components):
+        for node in sorted(comp):
             partition[node] = idx
     return partition
 
@@ -64,7 +68,7 @@ def run_clusters(run_dir: Path) -> None:
     prox_dir = run_dir / "proximity"
     graph_path = prox_dir / "graph.json"
 
-    with open(graph_path) as fh:
+    with open(graph_path, encoding="utf-8") as fh:
         graph_data: dict[str, Any] = json.load(fh)
 
     G = graph_json_to_nx(graph_data)

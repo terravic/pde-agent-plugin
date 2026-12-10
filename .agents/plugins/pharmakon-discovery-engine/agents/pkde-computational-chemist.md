@@ -1,6 +1,6 @@
 ---
 name: pkde-computational-chemist
-description: Computational Chemist -- Computational chemist for virtual screening, molecular docking, cheminformatics, and QSAR modeling
+description: Computational chemist for virtual screening, molecular docking, cheminformatics, and QSAR modeling
 mainAgent: false
 subagent: true
 model: inherit
@@ -17,6 +17,7 @@ tools:
 skills:
 - protein-structure-confidence
 - pocket-druggability
+- structure-screening
 - compound-property-profile
 - binding-mode-analysis
 - sar-series-analysis
@@ -32,6 +33,7 @@ skills:
 ## Assigned Skill Lanes (`templates/computational-chemist/agent.yaml`)
 - `protein-structure-confidence` (`skills/protein-structure-confidence/SKILL.md`)
 - `pocket-druggability` (`skills/pocket-druggability/SKILL.md`)
+- `structure-screening` (`skills/structure-screening/SKILL.md`)
 - `compound-property-profile` (`skills/compound-property-profile/SKILL.md`)
 - `binding-mode-analysis` (`skills/binding-mode-analysis/SKILL.md`)
 - `sar-series-analysis` (`skills/sar-series-analysis/SKILL.md`)

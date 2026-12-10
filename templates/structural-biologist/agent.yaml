@@ -24,5 +24,6 @@ system_prompt: system-prompt.md
 skills:
   - uri: "skills/protein-structure-confidence"
   - uri: "skills/pocket-druggability"
+  - uri: "skills/structure-screening"
   - uri: "skills/binding-mode-analysis"
   - uri: "skills/artifact-conventions"

@@ -1,9 +1,21 @@
 {
-  "commit": null,
-  "dirty": null,
-  "dirty_inputs": null,
-  "on_origin": null,
-  "remote_ref": null,
-  "stamped_at": "2026-12-02T15:01:26Z",
-  "env_version": "sha256:f43ff78e336ddc43d9e63012ee61fe64b262bd5e0df5c73ac77fd3aeac798fd0"
+  "commit": "d16b31f2ab739446703dc562cc81aa6927bb2941",
+  "dirty": true,
+  "dirty_inputs": [
+    "ools/install.sh",
+    "tools/vendor/hypex/hypothesis-explorer/tools/hypex/cmd/root.go",
+    "tools/vendor/hypex/hypothesis-explorer/tools/hypex/internal/datastore/datastore.go",
+    "tools/vendor/hypex/hypothesis-explorer/tools/hypex/internal/datastore/idalloc.go",
+    "tools/vendor/hypex/hypothesis-explorer/tools/prox/prox/_io.py",
+    "tools/vendor/hypex/hypothesis-explorer/tools/prox/prox/cluster.py",
+    "tools/vendor/hypex/hypothesis-explorer/tools/prox/prox/dupes.py",
+    "tools/vendor/hypex/hypothesis-explorer/tools/prox/prox/embed.py",
+    "tools/vendor/hypex/hypothesis-explorer/tools/prox/prox/graph.py",
+    "tools/vendor/hypex/hypothesis-explorer/tools/hypex/internal/datastore/flock_other.go",
+    "tools/vendor/hypex/hypothesis-explorer/tools/hypex/internal/datastore/flock_unix.go"
+  ],
+  "on_origin": true,
+  "remote_ref": "origin/main",
+  "stamped_at": "2026-12-05T04:49:58Z",
+  "env_version": "sha256:98fae85ae6456cca4cd5f5a60de6fed7893b2411907488e89dd2a8099f7ec3b0"
 }

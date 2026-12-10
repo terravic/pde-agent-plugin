@@ -64,12 +64,18 @@ def test_compiled_agents_have_subagent_and_communication_tools() -> None:
 
 def test_dynamic_workspace_isolation_and_fresh_bootstrap(tmp_path: Path, monkeypatch) -> None:
     """Verify resolve_project_root never falls back to static demo .pkde-workspace root
-    and fresh=True wipes stale workspace state cleanly.
+    and fresh=True wipes stale workspace state cleanly without mutating tracked repo files.
     """
+    from pkde_plugin import tool_bridge as tb_mod
+
+    fake_repo = tmp_path / "repo"
+    (fake_repo / ".pkde-workspace").mkdir(parents=True)
+    monkeypatch.setattr(tb_mod, "REPO_ROOT", fake_repo)
     monkeypatch.delenv("PKDE_PROJECT", raising=False)
     monkeypatch.chdir(tmp_path)
     resolved = resolve_project_root(None)
-    assert resolved != (REPO_ROOT / ".pkde-workspace").resolve()
+    assert resolved != (fake_repo / ".pkde-workspace").resolve()
+    assert resolved == (fake_repo / ".pkde-workspace" / "default-program").resolve()
 
     ws = tmp_path / "clean-ws"
     res1 = pkde_bootstrap_session(

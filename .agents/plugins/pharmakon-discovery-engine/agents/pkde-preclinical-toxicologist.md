@@ -1,6 +1,6 @@
 ---
 name: pkde-preclinical-toxicologist
-description: Preclinical Toxicologist -- Preclinical toxicologist for safety pharmacology, toxicology study design, and therapeutic index assessment
+description: Preclinical toxicologist for safety pharmacology, toxicology study design, and therapeutic index assessment
 mainAgent: false
 subagent: true
 model: inherit

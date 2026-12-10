@@ -27,18 +27,37 @@ var RunSubdirs = []string{
 // stays within baseDir. Returns the cleaned absolute path or an error
 // if the path escapes.
 func ConfinePath(baseDir, untrusted string) (string, error) {
-	// Reject absolute untrusted paths outright -- a run ID should never be
-	// an absolute path regardless of how filepath.Join would handle it.
-	if filepath.IsAbs(untrusted) {
+	// Reject empty, dot-only, and absolute untrusted paths outright -- a run ID
+	// must identify a strict descendant beneath baseDir.
+	if strings.TrimSpace(untrusted) == "" || filepath.IsAbs(untrusted) {
 		return "", fmt.Errorf("path %q escapes base directory %q", untrusted, baseDir)
 	}
 	base := filepath.Clean(baseDir)
 	joined := filepath.Join(base, untrusted)
 	cleaned := filepath.Clean(joined)
-	// Ensure cleaned path is within base directory.
+	// Ensure cleaned path is strictly within base directory (rejects "" / ".").
 	// Add separator to avoid prefix false positives (e.g., runs vs runs-evil).
-	if cleaned != base && !strings.HasPrefix(cleaned+string(os.PathSeparator), base+string(os.PathSeparator)) {
+	if cleaned == base || !strings.HasPrefix(cleaned+string(os.PathSeparator), base+string(os.PathSeparator)) {
 		return "", fmt.Errorf("path %q escapes base directory %q", untrusted, baseDir)
+	}
+	// Reject symlinks on any existing path component beneath baseDir.
+	rel, err := filepath.Rel(base, cleaned)
+	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+		return "", fmt.Errorf("path %q escapes base directory %q", untrusted, baseDir)
+	}
+	curr := base
+	for _, part := range strings.Split(rel, string(os.PathSeparator)) {
+		if part == "" || part == "." {
+			continue
+		}
+		curr = filepath.Join(curr, part)
+		if info, lstatErr := os.Lstat(curr); lstatErr == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return "", fmt.Errorf("path %q traverses symlink %q", untrusted, curr)
+			}
+		} else if !os.IsNotExist(lstatErr) {
+			return "", fmt.Errorf("inspecting path %q: %w", curr, lstatErr)
+		}
 	}
 	return cleaned, nil
 }

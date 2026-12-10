@@ -1,6 +1,6 @@
 ---
 name: pkde-medicinal-chemist
-description: Medicinal Chemist -- Medicinal chemist for SAR analysis, analog design, scaffold optimization, and drug-likeness assessment
+description: Medicinal chemist for SAR analysis, analog design, scaffold optimization, and drug-likeness assessment
 mainAgent: false
 subagent: true
 model: inherit
@@ -16,6 +16,7 @@ tools:
 - send_message
 skills:
 - compound-property-profile
+- compound-identity-resolution
 - admet-property-prediction
 - sar-series-analysis
 - structure-similarity-search
@@ -29,6 +30,7 @@ skills:
 
 ## Assigned Skill Lanes (`templates/medicinal-chemist/agent.yaml`)
 - `compound-property-profile` (`skills/compound-property-profile/SKILL.md`)
+- `compound-identity-resolution` (`skills/compound-identity-resolution/SKILL.md`)
 - `admet-property-prediction` (`skills/admet-property-prediction/SKILL.md`)
 - `sar-series-analysis` (`skills/sar-series-analysis/SKILL.md`)
 - `structure-similarity-search` (`skills/structure-similarity-search/SKILL.md`)

@@ -21,9 +21,9 @@ project-<name>/
 |   |-- hypotheses/                   # coscientist, hypex, adopted
 |   |-- literature/                   # litref
 |   |-- expression/                   # expression
-|   |-- docking/                      # (declared, no tool writes yet)
-|   |-- compounds/                    # (declared, no tool writes yet)
-|   |-- assays/                       # (declared, no tool writes yet)
+|   |-- docking/                      # docking, screen
+|   |-- compounds/                    # compound, analog, similar, mmp, mpo, pubchem
+|   |-- assays/                       # assay, selectivity
 |   '-- reanalysis/<date>-<agent>/    # Independent re-analysis output
 |-- findings/                         # Layer 1: Specialist Reports
 |   |-- structural-biology/
@@ -105,13 +105,13 @@ The locator identifies where in the artifact the value lives:
 - **JSONPath (RFC 9535 subset)** for `.json`, `.analysis.json`, and `.meta.json` files. Supported syntax: `$`, dot and bracket child selectors, single-index array access `[N]`, and slice notation `[start:end]`. Recursive descent (`..`) and filter expressions (`?()`) are not supported -- source tags must resolve to exactly one scalar value.
   `{source: raw/structures/target-apo.analysis.json $.pocket_volume}`
 - **Line number** for non-JSON text or when field-level precision is unnecessary:
-  `{source: raw/structures/target-apo.meta.json:14}`
+  `{source: raw/structures/target-apo.meta.json :14}`
 
 The locator must resolve to a **scalar value** (string, number, boolean, or null). Tags whose locators resolve to an object or array produce a format warning -- the claimed value cannot be tolerance-compared against a non-scalar.
 
-Path and JSONPath locator are space-separated (not colon-separated) to avoid
-ambiguity with colons in file paths. Line-number locators use the `:N` suffix
-convention.
+Path and locator are always space-separated (never `#`- or colon-attached to
+the path) so the validator resolves the file path unambiguously. Line-number
+locators use a space-separated `:N` token.
 
 **Examples in context:**
 

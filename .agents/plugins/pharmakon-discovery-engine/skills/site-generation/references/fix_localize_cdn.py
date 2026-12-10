@@ -5,7 +5,7 @@ Post-build fix: localize CDN resources for offline use.
 Downloads external CSS and JS assets referenced by <link> and <script> tags
 in the built site, stores them in a ``vendor/`` directory, and rewrites HTML
 references to use local paths.  Handles transitive references such as
-Web Fonts CSS that pulls ``.woff2`` files from ``static-fonts.cdn.example.org``.
+Web Fonts CSS that pulls ``.woff2`` files from ``fonts.gstatic.com``.
 
 Run after ``pkde site build`` and before verification::
 
@@ -23,8 +23,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import sys
+import tempfile
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -35,10 +37,16 @@ from urllib.parse import urlparse
 # ---------------------------------------------------------------------------
 
 CDN_DOMAINS: set[str] = {
-    "fonts.cdn.example.org",
-    "static-fonts.cdn.example.org",
     "cdn.jsdelivr.net",
+    "cdnjs.cloudflare.com",
+    "unpkg.com",
+    "fonts.googleapis.com",
+    "fonts.gstatic.com",
 }
+
+MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024  # 20 MiB safety cap per asset
+_CHUNK_SIZE = 65536
+_CSS_FONT_ENDPOINT_RE = re.compile(r"/css2?$", re.IGNORECASE)
 
 # Web Fonts CSS expects a browser User-Agent to serve woff2.
 _USER_AGENT = (
@@ -52,12 +60,40 @@ _USER_AGENT = (
 
 
 def _is_cdn_url(url: str) -> bool:
-    """Return True if *url* points to one of the known CDN domains."""
+    """Return True if *url* uses HTTPS and targets an allowlisted CDN domain."""
     try:
-        host = urlparse(url).hostname or ""
+        parsed = urlparse(url)
     except ValueError:
         return False
-    return host in CDN_DOMAINS
+    host = (parsed.hostname or "").lower()
+    return parsed.scheme == "https" and host in {d.lower() for d in CDN_DOMAINS}
+
+
+def _is_safe_site_file(path: Path, resolved_root: Path) -> bool:
+    """Return True iff *path* is a non-symlink file confined inside *resolved_root*."""
+    if path.is_symlink():
+        return False
+    try:
+        resolved = path.resolve(strict=True)
+    except OSError:
+        return False
+    return resolved.is_file() and resolved.is_relative_to(resolved_root)
+
+
+class _ValidatedRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block HTTP redirects that leave HTTPS or the CDN_DOMAINS allowlist."""
+
+    max_redirections = 5
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _is_cdn_url(newurl):
+            raise urllib.error.URLError(
+                f"Blocked redirect outside CDN_DOMAINS: {newurl}"
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_URL_OPENER = urllib.request.build_opener(_ValidatedRedirectHandler())
 
 
 def _url_to_vendor_path(url: str) -> str:
@@ -71,8 +107,8 @@ def _url_to_vendor_path(url: str) -> str:
     --------
     >>> _url_to_vendor_path("https://cdn.jsdelivr.net/npm/3dmol@2.4.2/build/3Dmol-min.js")
     'vendor/cdn.jsdelivr.net/npm/3dmol@2.4.2/build/3Dmol-min.js'
-    >>> _url_to_vendor_path("https://fonts.cdn.example.org/css2?family=Roboto")
-    'vendor/fonts.cdn.example.org/css2_q_<hash>'
+    >>> _url_to_vendor_path("https://fonts.googleapis.com/css2?family=Roboto")
+    'vendor/fonts.googleapis.com/css2_q_<hash>'
     """
     parsed = urlparse(url)
     domain = parsed.hostname or "unknown"
@@ -81,7 +117,7 @@ def _url_to_vendor_path(url: str) -> str:
     path = parsed.path.lstrip("/")
     # Remove ".." segments to prevent directory traversal.
     segments = [s for s in path.split("/") if s and s != ".."]
-    path = "/".join(segments)
+    path = "/".join(segments) or "index"
 
     if parsed.query:
         qhash = hashlib.sha256(parsed.query.encode()).hexdigest()[:12]
@@ -92,41 +128,80 @@ def _url_to_vendor_path(url: str) -> str:
 
 
 def _download(url: str, dest: Path) -> bool:
-    """Download *url* to *dest*.  Return True on success, False on failure."""
-    if dest.exists() and dest.stat().st_size > 0:
+    """Download *url* to *dest* atomically with redirect & size guards."""
+    if not _is_cdn_url(url):
+        print(f"  WARNING: blocked non-allowlisted URL {url}")
+        return False
+    if dest.is_symlink():
+        print(f"  WARNING: refusing to write through symlink {dest}")
+        return False
+    if dest.is_file() and dest.stat().st_size > 0:
         return True  # already downloaded -- idempotent skip
 
     dest.parent.mkdir(parents=True, exist_ok=True)
 
     req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
+    tmp_path: Path | None = None
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            dest.write_bytes(resp.read())
+        with _URL_OPENER.open(req, timeout=30) as resp:
+            final_url = resp.geturl()
+            if not _is_cdn_url(final_url):
+                raise urllib.error.URLError(
+                    f"Blocked final URL outside CDN_DOMAINS: {final_url}"
+                )
+            with tempfile.NamedTemporaryFile(
+                dir=dest.parent, prefix=f".{dest.name}.", suffix=".tmp", delete=False
+            ) as tmp:
+                tmp_path = Path(tmp.name)
+                total = 0
+                while True:
+                    chunk = resp.read(_CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > MAX_DOWNLOAD_BYTES:
+                        raise OSError(
+                            f"Response exceeded {MAX_DOWNLOAD_BYTES} bytes limit"
+                        )
+                    tmp.write(chunk)
+        os.replace(tmp_path, dest)
+        tmp_path = None
     except (urllib.error.URLError, OSError, TimeoutError) as exc:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
         print(f"  WARNING: failed to download {url}: {exc}")
         return False
     return True
 
 
 def _relative_path(from_file: Path, to_file: Path) -> str:
-    """Compute a relative path from *from_file* to *to_file*.
-
-    Both paths must be relative to the same site root.
-    """
+    """Compute a POSIX relative URL path from *from_file* to *to_file*."""
     try:
-        return str(to_file.relative_to(from_file.parent))
+        return to_file.relative_to(from_file.parent).as_posix()
     except ValueError:
-        # Different subtrees -- walk via common ancestor.
-        from os.path import relpath
-
-        return relpath(to_file, from_file.parent)
+        return os.path.relpath(to_file, from_file.parent).replace("\\", "/")
 
 
 # ---------------------------------------------------------------------------
 # CSS transitive reference handling
 # ---------------------------------------------------------------------------
 
-_CSS_URL_RE = re.compile(r"""url\(\s*(['"]?)(https?://[^)'"]+)\1\s*\)""")
+_CSS_URL_RE = re.compile(
+    r"""url\(\s*(['"]?)(https?://[^)'"]+)\1\s*\)""",
+    re.IGNORECASE,
+)
+
+
+def _is_css_asset(url: str, dest: Path, *, is_script: bool) -> bool:
+    """Return True only when a downloaded <link> asset is a CSS stylesheet."""
+    if is_script:
+        return False
+    if dest.suffix.lower() == ".css":
+        return True
+    url_path = urlparse(url).path
+    return url_path.lower().endswith(".css") or bool(
+        _CSS_FONT_ENDPOINT_RE.search(url_path)
+    )
 
 
 def _localize_css_urls(
@@ -192,42 +267,47 @@ def _localize_html(
     text = html_file.read_text(encoding="utf-8")
     rewritten = 0
 
-    def _rewrite_tag(m: re.Match) -> str:
-        nonlocal rewritten
-        prefix = m.group(1)
-        url = m.group(2)
-        suffix = m.group(3)
+    def _make_rewriter(*, is_script: bool):
+        def _rewrite_tag(m: re.Match) -> str:
+            nonlocal rewritten
+            prefix = m.group(1)
+            url = m.group(2)
+            suffix = m.group(3)
 
-        if not _is_cdn_url(url):
-            return m.group(0)
+            if not _is_cdn_url(url):
+                return m.group(0)
 
-        rel_vendor = _url_to_vendor_path(url)
-        dest = site_dir / rel_vendor
-        # Verify the destination stays within site_dir.
-        resolved_dest = dest.resolve()
-        if not resolved_dest.is_relative_to(site_dir.resolve()):
-            return m.group(0)  # skip -- path escapes site_dir
-        if not _download(url, dest):
-            return m.group(0)  # keep original on failure
+            rel_vendor = _url_to_vendor_path(url)
+            dest = site_dir / rel_vendor
+            # Verify the destination stays within site_dir and is not a symlink.
+            if dest.is_symlink():
+                return m.group(0)
+            resolved_dest = dest.resolve()
+            if not resolved_dest.is_relative_to(site_dir.resolve()):
+                return m.group(0)  # skip -- path escapes site_dir
+            if not _download(url, dest):
+                return m.group(0)  # keep original on failure
 
-        manifest[url] = rel_vendor
+            manifest[url] = rel_vendor
 
-        # If this is a CSS file, handle transitive url() references.
-        if dest.suffix == ".css" or url.endswith(".css") or "css" in url:
-            try:
-                css_text = dest.read_text(encoding="utf-8")
-                new_css = _localize_css_urls(css_text, dest, site_dir, manifest)
-                if new_css != css_text:
-                    dest.write_text(new_css, encoding="utf-8")
-            except (UnicodeDecodeError, OSError) as exc:
-                print(f"  WARNING: could not process CSS in {dest}: {exc}")
+            # Only rewrite transitive url() references inside actual CSS stylesheets.
+            if _is_css_asset(url, dest, is_script=is_script):
+                try:
+                    css_text = dest.read_text(encoding="utf-8")
+                    new_css = _localize_css_urls(css_text, dest, site_dir, manifest)
+                    if new_css != css_text:
+                        dest.write_text(new_css, encoding="utf-8")
+                except (UnicodeDecodeError, OSError) as exc:
+                    print(f"  WARNING: could not process CSS in {dest}: {exc}")
 
-        local_rel = _relative_path(html_file, dest)
-        rewritten += 1
-        return f"{prefix}{local_rel}{suffix}"
+            local_rel = _relative_path(html_file, dest)
+            rewritten += 1
+            return f"{prefix}{local_rel}{suffix}"
 
-    text = _LINK_RE.sub(_rewrite_tag, text)
-    text = _SCRIPT_RE.sub(_rewrite_tag, text)
+        return _rewrite_tag
+
+    text = _LINK_RE.sub(_make_rewriter(is_script=False), text)
+    text = _SCRIPT_RE.sub(_make_rewriter(is_script=True), text)
 
     if rewritten > 0:
         html_file.write_text(text, encoding="utf-8")
@@ -249,17 +329,22 @@ def fix_localize_cdn(site_dir: Path) -> str:
 
     Detection guard: skips if no CDN references are found in any HTML file.
     """
+    resolved_root = site_dir.resolve()
     manifest_path = site_dir / "vendor" / "manifest.json"
 
-    # Load existing manifest for idempotency.
+    # Load existing manifest for idempotency (must be a confined JSON object).
     manifest: dict[str, str] = {}
-    if manifest_path.exists():
+    if manifest_path.exists() and _is_safe_site_file(manifest_path, resolved_root):
         try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                manifest = {str(k): str(v) for k, v in loaded.items()}
         except (json.JSONDecodeError, OSError):
             manifest = {}
 
-    html_files = list(site_dir.rglob("*.html"))
+    html_files = [
+        p for p in sorted(site_dir.rglob("*.html")) if _is_safe_site_file(p, resolved_root)
+    ]
     if not html_files:
         return "skipped -- no HTML files found"
 
@@ -288,8 +373,10 @@ def fix_localize_cdn(site_dir: Path) -> str:
             total_rewritten += count
             files_changed += 1
 
-    # Write manifest.
+    # Write manifest (refuse to follow symlinks or escape site_dir).
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    if manifest_path.is_symlink() or not manifest_path.resolve().is_relative_to(resolved_root):
+        return "error: vendor/manifest.json path escapes site directory"
     manifest_path.write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",

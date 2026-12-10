@@ -49,19 +49,43 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime
 from typing import Any
 
-import yaml
+try:
+    import yaml
+except ImportError:  # pragma: no cover
+    yaml = None  # type: ignore[assignment]
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s - %(levelname)s - %(message)s",
-)
 logger = logging.getLogger("sync_skills_to_registry")
 
 DEFAULT_REPO_URL = "https://example.org/pharmakon-discovery-engine.git"
 DEFAULT_LOCATION = "global"
 DEFAULT_CONCURRENCY = 5
 DEFAULT_CLONE_DEPTH = 50
+DEFAULT_CLI_TIMEOUT = 120
 REGISTRY_CLI_BIN = os.environ.get("AGENT_REGISTRY_CLI", "agent-registry-cli")
+
+
+def _fallback_parse_yaml_mapping(raw_yaml: str) -> dict[str, Any]:
+    """Minimal line-based YAML mapping fallback used only when PyYAML is absent."""
+    result: dict[str, Any] = {}
+    for line in raw_yaml.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or ":" not in stripped:
+            continue
+        if line[:1].isspace():
+            continue
+        key, _, val = stripped.partition(":")
+        key = key.strip()
+        val = val.strip()
+        if not key or not val:
+            continue
+        if (val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'")):
+            try:
+                result[key] = json.loads(val) if val.startswith('"') else val[1:-1]
+            except ValueError:
+                result[key] = val[1:-1]
+        else:
+            result[key] = val
+    return result
 
 
 def parse_frontmatter(content: str) -> dict[str, Any]:
@@ -71,7 +95,17 @@ def parse_frontmatter(content: str) -> dict[str, Any]:
     if not match:
         return {}
     try:
-        return yaml.safe_load(match.group(1)) or {}
+        parsed = (
+            yaml.safe_load(match.group(1))
+            if yaml is not None
+            else _fallback_parse_yaml_mapping(match.group(1))
+        )
+        if parsed is None:
+            return {}
+        if not isinstance(parsed, dict):
+            logger.warning("YAML frontmatter must be a mapping, got %s", type(parsed).__name__)
+            return {}
+        return parsed
     except Exception as e:
         logger.warning("Failed to parse YAML frontmatter: %s", e)
         return {}
@@ -79,9 +113,11 @@ def parse_frontmatter(content: str) -> dict[str, Any]:
 
 def normalize_skill_id(raw_name: str) -> str:
     """Normalizes skill ID to lowercase alphanumeric and hyphens, enforcing min 4 chars."""
-    normalized = raw_name.strip().lower().replace("_", "-")
+    normalized = str(raw_name).strip().lower().replace("_", "-")
     normalized = re.sub(r"[^a-z0-9\-]", "", normalized)
-    normalized = re.sub(r"^-+|-+$", "", normalized)
+    normalized = re.sub(r"-{2,}", "-", normalized).strip("-")
+    if not normalized:
+        return "skill-tool"
     if len(normalized) < 4:
         normalized = f"{normalized}-tool"
     return normalized
@@ -136,14 +172,35 @@ def package_skill_to_zip(skill_dir: pathlib.Path, zip_path: pathlib.Path) -> Non
 def get_git_last_commit_time(
     repo_dir: pathlib.Path, rel_path: pathlib.Path
 ) -> datetime | None:
-    """Returns the UTC datetime of the latest modification under the relative path."""
+    """Returns the UTC datetime of the latest Git commit (or mtime fallback) for rel_path."""
     try:
+        res = subprocess.run(
+            ["git", "-C", str(repo_dir), "log", "-1", "--format=%cI", "--", str(rel_path)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            check=False,
+        )
+        ts_str = (res.stdout or "").strip()
+        if res.returncode == 0 and ts_str:
+            return datetime.fromisoformat(ts_str.replace("Z", "+00:00")).astimezone(UTC)
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        logger.debug("Git commit time lookup fell back to mtime for '%s': %s", rel_path, e)
+
+    try:
+        resolved_repo = repo_dir.resolve()
         target = (repo_dir / rel_path).resolve()
-        if not target.exists():
+        if not target.exists() or not target.is_relative_to(resolved_repo):
             return None
         mtimes = [target.stat().st_mtime]
         if target.is_dir():
-            mtimes.extend(p.stat().st_mtime for p in target.rglob("*") if p.exists())
+            mtimes.extend(
+                p.stat().st_mtime
+                for p in target.rglob("*")
+                if _is_safe_path_within(p, target) and p.exists()
+            )
         return datetime.fromtimestamp(max(mtimes), tz=UTC)
     except Exception as e:
         logger.debug("Could not determine modification time for '%s': %s", rel_path, e)
@@ -167,18 +224,21 @@ def discover_skills(repo_dir: pathlib.Path) -> list[dict[str, Any]]:
         content = skill_md_path.read_text(encoding="utf-8")
         frontmatter = parse_frontmatter(content)
 
-        raw_name = frontmatter.get("name") or skill_dir.name
+        fm_name = frontmatter.get("name")
+        raw_name = fm_name.strip() if isinstance(fm_name, str) and fm_name.strip() else skill_dir.name
         skill_id = normalize_skill_id(raw_name)
-        description = frontmatter.get("description", "").strip()
+        fm_desc = frontmatter.get("description")
+        description = fm_desc.strip() if isinstance(fm_desc, str) else ""
         meta_block = (
             frontmatter.get("metadata")
             if isinstance(frontmatter.get("metadata"), dict)
             else {}
         )
+        raw_display = frontmatter.get("display_name") or meta_block.get("display_name")
         display_name = (
-            frontmatter.get("display_name")
-            or meta_block.get("display_name")
-            or raw_name.replace("-", " ").replace("_", " ").title()
+            str(raw_display).strip()
+            if isinstance(raw_display, (str, int, float)) and str(raw_display).strip()
+            else raw_name.replace("-", " ").replace("_", " ").title()
         )
 
         if not description:
@@ -252,9 +312,21 @@ def is_skill_up_to_date(
 class AgentRegistryClient:
     """Client for managing skills in an Agent Registry via CLI."""
 
-    def __init__(self, project_id: str, location: str):
+    def __init__(self, project_id: str, location: str, timeout: int = DEFAULT_CLI_TIMEOUT):
         self.project_id = project_id
         self.location = location
+        self.timeout = timeout
+
+    def _run_cli(self, cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=self.timeout,
+            check=False,
+        )
 
     def list_existing_skills(self) -> dict[str, dict[str, Any]]:
         """Lists existing skills and returns mapping of skill_id to skill dictionary."""
@@ -266,7 +338,11 @@ class AgentRegistryClient:
             f"--project={self.project_id}",
             "--format=json",
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True)
+        try:
+            res = self._run_cli(cmd)
+        except (OSError, subprocess.SubprocessError) as e:
+            logger.warning("Could not list skills from Agent Registry: %s", e)
+            return {}
         if res.returncode != 0:
             logger.warning("Could not list skills from Agent Registry: %s", res.stderr)
             return {}
@@ -302,7 +378,11 @@ class AgentRegistryClient:
             f"--project={self.project_id}",
             "--format=json",
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True)
+        try:
+            res = self._run_cli(cmd)
+        except (OSError, subprocess.SubprocessError) as e:
+            logger.warning("Could not list revisions for skill '%s': %s", target_skill, e)
+            return None
         if res.returncode != 0:
             logger.warning(
                 "Could not list revisions for skill '%s': %s", target_skill, res.stderr
@@ -339,9 +419,13 @@ class AgentRegistryClient:
         ]
         total_attempts = max_retries + 1
         for attempt in range(total_attempts):
-            rev_res = subprocess.run(rev_cmd, capture_output=True, text=True)
-            if rev_res.returncode == 0:
-                return f"projects/{self.project_id}/locations/{self.location}/skills/{target_skill}/revisions/{rev_id}"
+            try:
+                rev_res = self._run_cli(rev_cmd)
+                if rev_res.returncode == 0:
+                    return f"projects/{self.project_id}/locations/{self.location}/skills/{target_skill}/revisions/{rev_id}"
+                err_msg = rev_res.stderr.strip()
+            except (OSError, subprocess.SubprocessError) as exc:
+                err_msg = str(exc)
             if attempt < max_retries:
                 logger.warning(
                     "Revision creation for '%s' failed (attempt %d/%d), retrying in %ds: %s",
@@ -349,12 +433,12 @@ class AgentRegistryClient:
                     attempt + 1,
                     total_attempts,
                     attempt + 1,
-                    rev_res.stderr.strip(),
+                    err_msg,
                 )
                 time.sleep(1.0 * (attempt + 1))
             else:
                 raise RuntimeError(
-                    f"Failed to create revision '{rev_id}' for skill '{target_skill}': {rev_res.stderr.strip()}"
+                    f"Failed to create revision '{rev_id}' for skill '{target_skill}': {err_msg}"
                 )
 
     def activate_skill(
@@ -383,9 +467,13 @@ class AgentRegistryClient:
 
         total_attempts = max_retries + 1
         for attempt in range(total_attempts):
-            update_res = subprocess.run(update_cmd, capture_output=True, text=True)
-            if update_res.returncode == 0:
-                return
+            try:
+                update_res = self._run_cli(update_cmd)
+                if update_res.returncode == 0:
+                    return
+                err_msg = update_res.stderr.strip()
+            except (OSError, subprocess.SubprocessError) as exc:
+                err_msg = str(exc)
             if attempt < max_retries:
                 logger.warning(
                     "Activation for '%s' failed (attempt %d/%d), retrying in %ds: %s",
@@ -393,12 +481,12 @@ class AgentRegistryClient:
                     attempt + 1,
                     total_attempts,
                     attempt + 1,
-                    update_res.stderr.strip(),
+                    err_msg,
                 )
                 time.sleep(1.0 * (attempt + 1))
             else:
                 raise RuntimeError(
-                    f"Failed to activate skill '{target_skill}': {update_res.stderr.strip()}"
+                    f"Failed to activate skill '{target_skill}': {err_msg}"
                 )
 
     def sync_skill(
@@ -426,7 +514,10 @@ class AgentRegistryClient:
                 f"--display-name={display_name}",
                 f"--description={description}",
             ]
-            create_res = subprocess.run(create_cmd, capture_output=True, text=True)
+            try:
+                create_res = self._run_cli(create_cmd)
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise RuntimeError(f"Failed to create skill '{skill_id}': {exc}") from exc
             if create_res.returncode != 0:
                 raise RuntimeError(
                     f"Failed to create skill '{skill_id}': {create_res.stderr.strip()}"
@@ -639,9 +730,31 @@ def sync_skills(
 
     with tempfile.TemporaryDirectory() as temp_dir:
         temp_path = pathlib.Path(temp_dir)
-        _ = (repo_url, clone_depth)
-        source_path = pathlib.Path(skills_dir or "skills").resolve()
-        logger.info("Discovering skills from local directory %s ...", source_path)
+        if skills_dir is not None:
+            source_path = pathlib.Path(skills_dir).resolve()
+            logger.info("Discovering skills from local directory %s ...", source_path)
+        else:
+            clean_url = str(repo_url or "").strip()
+            if not clean_url or clean_url.startswith("-"):
+                raise ValueError(f"Invalid --repo-url value: {repo_url!r}")
+            if clone_depth < 1:
+                raise ValueError(f"--clone-depth must be >= 1, got {clone_depth}")
+            clone_dir = temp_path / "repo"
+            logger.info("Cloning %s (depth=%d) into %s ...", clean_url, clone_depth, clone_dir)
+            clone_res = subprocess.run(
+                ["git", "clone", "--depth", str(clone_depth), "--", clean_url, str(clone_dir)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=180,
+                check=False,
+            )
+            if clone_res.returncode != 0:
+                raise RuntimeError(
+                    f"Failed to clone skills repo '{clean_url}': {clone_res.stderr.strip()}"
+                )
+            source_path = clone_dir / "skills" if (clone_dir / "skills").is_dir() else clone_dir
 
         discovered = discover_skills(source_path)
         logger.info(
@@ -785,7 +898,34 @@ def sync_skills(
         return discovered
 
 
+def _resolve_positive_int_opt(
+    cli_val: int | None,
+    env_name: str,
+    default: int,
+    flag_name: str,
+    parser: argparse.ArgumentParser,
+) -> int:
+    if cli_val is not None:
+        val = cli_val
+    else:
+        raw_env = os.environ.get(env_name, "").strip()
+        if not raw_env:
+            val = default
+        else:
+            try:
+                val = int(raw_env)
+            except ValueError:
+                parser.error(f"Invalid {env_name}={raw_env!r}: must be a positive integer")
+    if val < 1:
+        parser.error(f"{flag_name} must be >= 1 (got {val})")
+    return val
+
+
 def main() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s - %(levelname)s - %(message)s",
+    )
     parser = argparse.ArgumentParser(
         description="Package and sync skills from a local skills directory or Git repository."
     )
@@ -841,21 +981,31 @@ def main() -> None:
         "--concurrency",
         "-c",
         type=int,
-        default=int(
-            os.environ.get("AGENT_REGISTRY_SYNC_CONCURRENCY", str(DEFAULT_CONCURRENCY))
-        ),
+        default=None,
         help=f"Number of parallel worker threads for syncing skills (defaults to {DEFAULT_CONCURRENCY}).",
     )
     parser.add_argument(
         "--clone-depth",
         type=int,
-        default=int(
-            os.environ.get("AGENT_REGISTRY_CLONE_DEPTH", str(DEFAULT_CLONE_DEPTH))
-        ),
+        default=None,
         help=f"Git clone depth for change detection history (defaults to {DEFAULT_CLONE_DEPTH}).",
     )
 
     args = parser.parse_args()
+    concurrency = _resolve_positive_int_opt(
+        args.concurrency,
+        "AGENT_REGISTRY_SYNC_CONCURRENCY",
+        DEFAULT_CONCURRENCY,
+        "--concurrency",
+        parser,
+    )
+    clone_depth = _resolve_positive_int_opt(
+        args.clone_depth,
+        "AGENT_REGISTRY_CLONE_DEPTH",
+        DEFAULT_CLONE_DEPTH,
+        "--clone-depth",
+        parser,
+    )
 
     if not args.package_only and not args.dry_run and not args.project:
         logger.error(
@@ -873,8 +1023,8 @@ def main() -> None:
         dry_run=args.dry_run,
         force_update=args.force,
         activate_only=args.activate_all,
-        concurrency=args.concurrency,
-        clone_depth=args.clone_depth,
+        concurrency=concurrency,
+        clone_depth=clone_depth,
     )
 
 

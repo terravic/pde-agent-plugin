@@ -935,7 +935,7 @@ def _sanitize_external_urls(html: str) -> tuple[str, list[str]]:
 
     Returns ``(sanitized_html, list_of_warning_strings)``.
     """
-    from html import escape as html_escape
+    from html import escape as html_escape, unescape as html_unescape
 
     warnings: list[str] = []
 
@@ -944,7 +944,10 @@ def _sanitize_external_urls(html: str) -> tuple[str, list[str]]:
         src_match = _IMG_SRC_RE.search(tag)
         if not src_match:
             return tag
-        url = src_match.group(1)
+        url = html_unescape(src_match.group(1))
+        if _whatwg_normalize_url(url.lower()).startswith(_DANGEROUS_SCHEMES):
+            warnings.append(f"blocked data URI image: {url[:80]}")
+            return '<span class="blocked-image">[data URI image removed]</span>'
         if _is_external_url(url):
             safe_url = html_escape(url, quote=True)
             warnings.append(f"blocked external image: {url}")
@@ -953,9 +956,6 @@ def _sanitize_external_urls(html: str) -> tuple[str, list[str]]:
                 f'title="External image blocked: {safe_url}">'
                 f"[external image removed -- {safe_url}]</span>"
             )
-        if _whatwg_normalize_url(url.lower()).startswith(("data:",)):
-            warnings.append(f"blocked data URI image: {url[:80]}")
-            return '<span class="blocked-image">[data URI image removed]</span>'
         return tag  # relative/internal images are fine
 
     def _replace_a(match: re.Match) -> str:  # type: ignore[type-arg]
@@ -963,7 +963,7 @@ def _sanitize_external_urls(html: str) -> tuple[str, list[str]]:
         href_match = _A_HREF_RE.search(attrs)
         if not href_match:
             return match.group(0)
-        url = href_match.group(1)
+        url = html_unescape(href_match.group(1))
         if _whatwg_normalize_url(url.lower()).startswith(_DANGEROUS_SCHEMES):
             warnings.append(f"blocked dangerous link scheme: {url[:80]}")
             new_attrs = _A_HREF_RE.sub('href="#"', attrs)
@@ -1080,31 +1080,35 @@ def _render_site(
         viewers_dst = output_dir / "viewers"
         shutil.copytree(str(viewers_src), str(viewers_dst))
 
-    # Copy KaTeX assets for math rendering.
-    # KaTeX is npm-installed at provision time (install.sh); the dist/
-    # directory under the npm package contains the files the site needs.
-    # The generated site remains fully self-contained -- no CDN dependency.
-    tools_home = os.environ.get("PKDE_TOOLS_HOME", "tools")
-    katex_npm = Path(tools_home) / "npm" / "node_modules" / "katex" / "dist"
-    if not katex_npm.is_dir():
-        raise ArtifactError(
-            "KaTeX not installed",
-            detail=f"expected KaTeX at {katex_npm}",
-            remedy="Run install.sh to provision npm dependencies.",
-        )
-    katex_dst = output_dir / "katex"
-    katex_dst.mkdir()
-    # Copy the specific assets the site templates reference:
-    #   katex.min.css, katex.min.js, contrib/auto-render.min.js, fonts/
-    shutil.copy2(str(katex_npm / "katex.min.css"), str(katex_dst / "katex.min.css"))
-    shutil.copy2(str(katex_npm / "katex.min.js"), str(katex_dst / "katex.min.js"))
-    contrib_dst = katex_dst / "contrib"
-    contrib_dst.mkdir()
-    shutil.copy2(
-        str(katex_npm / "contrib" / "auto-render.min.js"),
-        str(contrib_dst / "auto-render.min.js"),
+    # Copy KaTeX assets for math rendering when provisioned under tools_home.
+    # Degrades gracefully to plain-text delimiters when KaTeX is not installed
+    # so `pkde site build` remains self-contained with zero CDN dependencies.
+    from ..core.env import tools_home as resolve_tools_home
+
+    katex_npm = resolve_tools_home() / "npm" / "node_modules" / "katex" / "dist"
+    katex_required = (
+        katex_npm / "katex.min.css",
+        katex_npm / "katex.min.js",
+        katex_npm / "contrib" / "auto-render.min.js",
     )
-    shutil.copytree(str(katex_npm / "fonts"), str(katex_dst / "fonts"))
+    katex_available = (
+        katex_npm.is_dir()
+        and all(p.is_file() for p in katex_required)
+        and (katex_npm / "fonts").is_dir()
+    )
+    env.globals["katex_available"] = katex_available
+    if katex_available:
+        katex_dst = output_dir / "katex"
+        katex_dst.mkdir()
+        shutil.copy2(str(katex_npm / "katex.min.css"), str(katex_dst / "katex.min.css"))
+        shutil.copy2(str(katex_npm / "katex.min.js"), str(katex_dst / "katex.min.js"))
+        contrib_dst = katex_dst / "contrib"
+        contrib_dst.mkdir()
+        shutil.copy2(
+            str(katex_npm / "contrib" / "auto-render.min.js"),
+            str(contrib_dst / "auto-render.min.js"),
+        )
+        shutil.copytree(str(katex_npm / "fonts"), str(katex_dst / "fonts"))
 
     # Helper for nav_sections kwargs shared across all pages
     def _nav(active: str | None = None) -> list[dict[str, Any]]:

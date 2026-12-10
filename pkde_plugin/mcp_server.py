@@ -49,29 +49,40 @@ except ImportError:  # pragma: no cover
         def __init__(self, name: str, instructions: str = "") -> None:
             self.name = name
             self.instructions = instructions
-            self._tools: dict[str, tuple[Callable[..., Any], dict[str, Any]]] = {}
+            self._tools: dict[str, tuple[Callable[..., Any], dict[str, Any], set[str]]] = {}
 
         def tool(self, annotations: Any = None) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
             def _decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
                 sig = inspect.signature(fn)
                 props: dict[str, Any] = {}
                 required: list[str] = []
+                nullable_keys: set[str] = set()
                 for p_name, param in sig.parameters.items():
                     ann = str(param.annotation)
-                    if ann.startswith("list") or ann.startswith("List"):
-                        p_type = "array"
-                    elif ann.startswith("dict") or ann.startswith("Dict"):
-                        p_type = "object"
-                    elif ann.startswith("int"):
-                        p_type = "integer"
-                    elif ann.startswith("bool"):
-                        p_type = "boolean"
-                    else:
-                        p_type = "string"
-                    props[p_name] = {"type": p_type}
+                    parts = [part.strip() for part in ann.split("|") if part.strip()]
+                    if "None" in parts:
+                        nullable_keys.add(p_name)
+                    non_none = [part for part in parts if part != "None"]
+                    json_types: list[str] = []
+                    for part in non_none:
+                        if part.startswith(("list", "List")):
+                            t = "array"
+                        elif part.startswith(("dict", "Dict")):
+                            t = "object"
+                        elif part.startswith("int"):
+                            t = "integer"
+                        elif part.startswith("bool"):
+                            t = "boolean"
+                        else:
+                            t = "string"
+                        if t not in json_types:
+                            json_types.append(t)
+                    if not json_types:
+                        json_types = ["string"]
+                    props[p_name] = {"type": json_types[0] if len(json_types) == 1 else json_types}
                     if param.default is inspect.Parameter.empty:
                         required.append(p_name)
-                schema = {
+                schema: dict[str, Any] = {
                     "name": fn.__name__,
                     "description": (inspect.getdoc(fn) or "").strip(),
                     "inputSchema": {
@@ -80,17 +91,50 @@ except ImportError:  # pragma: no cover
                         "required": required,
                     },
                 }
-                self._tools[fn.__name__] = (fn, schema)
+                if annotations is not None:
+                    if hasattr(annotations, "model_dump"):
+                        ann_dict = annotations.model_dump(by_alias=True, exclude_none=True)
+                    elif isinstance(annotations, dict):
+                        ann_dict = {k: v for k, v in annotations.items() if v is not None}
+                    else:
+                        ann_dict = {k: v for k, v in vars(annotations).items() if v is not None}
+                    if ann_dict:
+                        schema["annotations"] = ann_dict
+                self._tools[fn.__name__] = (fn, schema, nullable_keys)
                 return fn
 
             return _decorator
 
-        def handle_jsonrpc_message(self, msg: dict[str, Any]) -> dict[str, Any] | None:
-            method = msg.get("method", "")
+        def handle_jsonrpc_message(self, msg: Any) -> dict[str, Any] | None:
+            if not isinstance(msg, dict):
+                return {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32600, "message": "Invalid Request: message must be a JSON object"},
+                }
             msg_id = msg.get("id")
-            params = msg.get("params") or {}
+            method = msg.get("method")
+            if not isinstance(method, str) or not method:
+                if msg_id is None:
+                    return None
+                return {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "error": {"code": -32600, "message": "Invalid Request: method must be a non-empty string"},
+                }
             if msg_id is None or method.startswith("notifications/"):
                 return None
+            raw_params = msg.get("params")
+            if raw_params is None:
+                params: dict[str, Any] = {}
+            elif isinstance(raw_params, dict):
+                params = raw_params
+            else:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "error": {"code": -32602, "message": "Invalid params: params must be a JSON object"},
+                }
             if method == "initialize":
                 return {
                     "jsonrpc": "2.0",
@@ -108,10 +152,16 @@ except ImportError:  # pragma: no cover
                 return {
                     "jsonrpc": "2.0",
                     "id": msg_id,
-                    "result": {"tools": [schema for _, schema in self._tools.values()]},
+                    "result": {"tools": [schema for _, schema, _ in self._tools.values()]},
                 }
             if method == "tools/call":
                 t_name = params.get("name", "")
+                if not isinstance(t_name, str) or not t_name:
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": msg_id,
+                        "error": {"code": -32602, "message": "Invalid params: tool name must be a non-empty string"},
+                    }
                 t_args = params.get("arguments")
                 if t_args is None:
                     t_args = {}
@@ -127,7 +177,7 @@ except ImportError:  # pragma: no cover
                         "id": msg_id,
                         "error": {"code": -32601, "message": f"Unknown tool: {t_name}"},
                     }
-                fn, schema = self._tools[t_name]
+                fn, schema, nullable_keys = self._tools[t_name]
                 input_schema = schema.get("inputSchema") or {}
                 allowed_props: dict[str, Any] = input_schema.get("properties") or {}
                 required_props: list[str] = input_schema.get("required") or []
@@ -153,15 +203,29 @@ except ImportError:  # pragma: no cover
                     }
                 for arg_k, arg_v in t_args.items():
                     if arg_v is None:
+                        if arg_k in required_props or arg_k not in nullable_keys:
+                            return {
+                                "jsonrpc": "2.0",
+                                "id": msg_id,
+                                "error": {
+                                    "code": -32602,
+                                    "message": f"Invalid params: argument {arg_k!r} cannot be null",
+                                },
+                            }
                         continue
                     expected_t = (allowed_props.get(arg_k) or {}).get("type")
-                    type_ok = (
-                        (expected_t == "string" and isinstance(arg_v, str))
-                        or (expected_t == "integer" and isinstance(arg_v, int) and not isinstance(arg_v, bool))
-                        or (expected_t == "boolean" and isinstance(arg_v, bool))
-                        or (expected_t == "array" and isinstance(arg_v, list))
-                        or (expected_t == "object" and isinstance(arg_v, dict))
-                        or expected_t is None
+                    allowed_types = (
+                        expected_t
+                        if isinstance(expected_t, list)
+                        else ([expected_t] if expected_t is not None else [])
+                    )
+                    type_ok = not allowed_types or any(
+                        (t == "string" and isinstance(arg_v, str))
+                        or (t == "integer" and isinstance(arg_v, int) and not isinstance(arg_v, bool))
+                        or (t == "boolean" and isinstance(arg_v, bool))
+                        or (t == "array" and isinstance(arg_v, list))
+                        or (t == "object" and isinstance(arg_v, dict))
+                        for t in allowed_types
                     )
                     if not type_ok:
                         return {
@@ -205,6 +269,13 @@ except ImportError:  # pragma: no cover
                 try:
                     msg = json.loads(line)
                 except ValueError:
+                    err_resp = {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {"code": -32700, "message": "Parse error"},
+                    }
+                    sys.stdout.write(json.dumps(err_resp) + "\n")
+                    sys.stdout.flush()
                     continue
                 resp = self.handle_jsonrpc_message(msg)
                 if resp is not None:
@@ -250,7 +321,7 @@ def pkde_bootstrap_session(
     program_name: str | None = None,
     stage: int | None = None,
     project_dir: str | None = None,
-    host: str = "127.0.0.1",
+    host: str | None = None,
     port: int = 8765,
     start_server: bool = True,
     fresh: bool = False,
@@ -289,8 +360,9 @@ def pkde_exec(
     work_order_id: str | None = None,
     agent_role: str | None = None,
     run_id: str | None = None,
+    agent_slug: str | None = None,
 ) -> dict[str, Any]:
-    """Execute any `pkde` CLI command (e.g., 'doctor --json', 'genetics fetch TP53 --json', 'genetics analyze TP53 --json') with optional concurrent subagent attribution (`work_order_id`, `agent_role`, `run_id`) and return structured JSON output."""
+    """Execute any `pkde` CLI command (e.g., 'doctor --json', 'genetics fetch TP53 --json', 'genetics analyze TP53 --json') with optional concurrent subagent attribution (`work_order_id`, `agent_role`, `run_id`, `agent_slug`) and return structured JSON output."""
     return _exec(
         command=command,
         project_dir=project_dir,
@@ -298,6 +370,7 @@ def pkde_exec(
         work_order_id=work_order_id,
         agent_role=agent_role,
         run_id=run_id,
+        agent_slug=agent_slug,
     )
 
 
@@ -343,8 +416,8 @@ def pkde_dispatch_cohort(
 )
 def pkde_manage_cohort(
     action: str = "status",
-    work_order_ids: str | None = None,
-    subagent_bindings: str | None = None,
+    work_order_ids: list[str] | str | None = None,
+    subagent_bindings: dict[str, str] | str | None = None,
     project_dir: str | None = None,
     work_order_id: str | None = None,
     subagent_id: str | None = None,
@@ -420,7 +493,7 @@ def pkde_render_dashboard(
     project_dir: str | None = None,
     output_path: str | None = None,
 ) -> dict[str, Any]:
-    """Build and render the self-contained PkDE Interactive Scientific Dashboard (`dashboard.html`) with the multi-agent lineage graph and all 14 embedded scientific viewers."""
+    """Build and render the self-contained PkDE Interactive Scientific Dashboard (`dashboard.html`) with the multi-agent lineage graph and all 20 scientific studios (14 core viewers + 6 specialist studios)."""
     return _render_dashboard(
         project_dir=project_dir,
         output_path=output_path,

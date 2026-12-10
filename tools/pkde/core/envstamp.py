@@ -35,7 +35,7 @@ from datetime import datetime, timezone
 from importlib import metadata
 from pathlib import Path
 
-from .paths import confine_path, sanitize_slug
+from .paths import confine_path, is_safe_to_open, sanitize_slug
 
 #: The document whose hash is ENV_VERSION.
 MANIFEST = "env-manifest.txt"
@@ -114,6 +114,25 @@ def _binaries(bin_dir: Path) -> list[str]:
     return rows
 
 
+def _git(*args: str, cwd: Path) -> str | None:
+    """Run a read-only git command, or return None if unavailable."""
+    try:
+        done = subprocess.run(
+            ["git", *args],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode != 0:
+        return None
+    return done.stdout.strip()
+
+
 def source_tree() -> Path:
     """The checkout this code is running from."""
     # pkde/core/envstamp.py -> pkde/core -> pkde -> tools
@@ -122,13 +141,61 @@ def source_tree() -> Path:
 
 def source_commit(tree: Path | None = None) -> dict[str, object]:
     """Return the source tree metadata record written beside ENV_VERSION."""
-    _ = tree or source_tree()
+    tree = tree or source_tree()
+    head = _git("rev-parse", "HEAD", cwd=tree)
+    if head is None:
+        return {
+            "commit": None,
+            "dirty": None,
+            "dirty_inputs": None,
+            "on_origin": None,
+            "remote_ref": None,
+        }
+
+    status = _git("status", "--porcelain", "--", ".", cwd=tree)
+    dirty = None if status is None else bool(status)
+
+    inputs = _git("status", "--porcelain", "--", *PROVISIONING_INPUTS, cwd=tree)
+    dirty_inputs = (
+        None
+        if inputs is None
+        else [line[3:].strip() for line in inputs.splitlines() if line.strip()]
+    )
+
+    on_origin: bool | None = None
+    remote_ref: str | None = None
+    refs_output = _git(
+        "for-each-ref", "--format=%(refname)", "refs/remotes/origin/", cwd=tree
+    )
+    if refs_output is not None:
+        refs = [r.strip() for r in refs_output.splitlines() if r.strip()]
+        if refs:
+            on_origin = False
+            for ref in refs:
+                short_ref = ref.replace("refs/remotes/", "", 1)
+                try:
+                    probe = subprocess.run(
+                        ["git", "merge-base", "--is-ancestor", head, short_ref],
+                        cwd=str(tree),
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        timeout=10,
+                        check=False,
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    continue
+                if probe.returncode == 0:
+                    on_origin = True
+                    remote_ref = short_ref
+                    break
+
     return {
-        "commit": None,
-        "dirty": None,
-        "dirty_inputs": None,
-        "on_origin": None,
-        "remote_ref": None,
+        "commit": head,
+        "dirty": dirty,
+        "dirty_inputs": dirty_inputs,
+        "on_origin": on_origin,
+        "remote_ref": remote_ref,
     }
 
 
@@ -143,18 +210,26 @@ PROVISIONING_INPUTS = (
 
 
 def provisioning_drift(stamped: str, tree: Path | None = None) -> list[str] | None:
-    """Return provisioning drift status when available, or None."""
-    _ = (stamped, tree)
-    return None
+    """Return provisioning inputs changed since *stamped*, or None if unanswerable."""
+    tree = tree or source_tree()
+    if _git("cat-file", "-e", f"{stamped}^{{commit}}", cwd=tree) is None:
+        return None
+    changed = _git(
+        "diff", "--name-only", stamped, "HEAD", "--", *PROVISIONING_INPUTS, cwd=tree
+    )
+    if changed is None:
+        return None
+    return [line.strip() for line in changed.splitlines() if line.strip()]
 
 
 def read_source(home: Path) -> dict[str, object] | None:
     """The source record written beside the stamp, if there is one."""
     path = home / SOURCE
-    if not path.is_file():
+    if not (path.is_file() and is_safe_to_open(path)):
         return None
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+        return parsed if isinstance(parsed, dict) else None
     except (OSError, ValueError):
         return None
 
@@ -253,10 +328,10 @@ def read_state(home: Path) -> EnvState:
     stamp_path = home / STAMP
     manifest_path = home / MANIFEST
     stamped = None
-    if stamp_path.is_file():
+    if stamp_path.is_file() and is_safe_to_open(stamp_path):
         stamped = stamp_path.read_text(encoding="utf-8").strip() or None
     recorded = None
-    if manifest_path.is_file():
+    if manifest_path.is_file() and is_safe_to_open(manifest_path):
         recorded = manifest_path.read_text(encoding="utf-8")
     return EnvState(
         home=home, stamped=stamped, recorded=recorded, live=build_manifest(home)
@@ -427,7 +502,9 @@ def stamp(home: Path, note: str | None = None) -> dict[str, object]:
                 marker += "+dirty"
             entry += f"\tsrc={marker}"
         if note:
-            entry += f"\t{note}"
+            clean_note = " ".join(note.replace("\t", " ").splitlines()).strip()
+            if clean_note:
+                entry += f"\t{clean_note}"
         with (home / HISTORY).open("a", encoding="utf-8") as handle:
             handle.write(entry + "\n")
 
@@ -446,13 +523,18 @@ def archived(home: Path, version: str) -> str | None:
     archive = home / ARCHIVE
     if not archive.is_dir():
         return None
-    wanted = sanitize_slug(version.replace(":", "-"))
+    try:
+        wanted = sanitize_slug(version.replace(":", "-"))
+    except ValueError:
+        return None
     exact = confine_path(archive, Path(f"{wanted}.txt"))
     if exact is None:
         return None
-    if exact.is_file():
+    if exact.is_file() and is_safe_to_open(exact):
         return exact.read_text(encoding="utf-8")
-    matches = sorted(p for p in archive.glob("*.txt") if p.stem.startswith(wanted))
+    matches = sorted(
+        p for p in archive.glob("*.txt") if p.stem.startswith(wanted) and is_safe_to_open(p)
+    )
     if len(matches) == 1:
         return matches[0].read_text(encoding="utf-8")
     return None
@@ -461,7 +543,7 @@ def archived(home: Path, version: str) -> str | None:
 def history(home: Path) -> list[tuple[str, str, str]]:
     """(timestamp, version, summary) oldest first."""
     path = home / HISTORY
-    if not path.is_file():
+    if not (path.is_file() and is_safe_to_open(path)):
         return []
     rows: list[tuple[str, str, str]] = []
     for line in path.read_text(encoding="utf-8").splitlines():

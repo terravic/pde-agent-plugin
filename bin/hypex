@@ -18,6 +18,10 @@ case "$ARCH_RAW" in
 esac
 
 NATIVE_BIN="$ROOT_DIR/tools/bin/arch/${OS}-${ARCH}/hypex"
+DEFAULT_SCHEMAS="$ROOT_DIR/tools/vendor/hypex/hypothesis-explorer/schemas"
+if [ -z "${HYPEX_SCHEMA_DIR:-}" ] && [ -d "$DEFAULT_SCHEMAS" ]; then
+  export HYPEX_SCHEMA_DIR="$DEFAULT_SCHEMAS"
+fi
 if [ -x "$NATIVE_BIN" ]; then
   exec "$NATIVE_BIN" "$@"
 fi

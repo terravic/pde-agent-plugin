@@ -129,10 +129,11 @@ analysis being cited, never from prose.
 
 **Upstream relay forwarding.** `tox margins` reads the PK NCA sidecar
 and forwards any upstream mandatory relays (e.g.,
-`pk.nca_assumes_linearity`). Any upstream relay present in the margins
-`.meta.json` must also be satisfied in the finding. Check
-`mandatory_relays` in both the `.analysis.json` and in each phase-1
-`.meta.json`.
+`pk.single_species_scaling` or `pk.rule_of_exponents_uncorrected`). Any
+upstream relay present in the margins `.meta.json` must also be
+satisfied in the finding, and any standing PK `method_caveat` should be
+preserved in caveats. Check `mandatory_relays` in both the
+`.analysis.json` and in each phase-1 `.meta.json`.
 
 ### Consequence rules
 
@@ -208,9 +209,10 @@ estimate, and do not proceed on an assumed result.
   independent lines of evidence.
 - **Ignoring upstream PK relays on the margins artifact.** `tox margins`
   forwards upstream relays from the PK sidecar (e.g.,
-  `pk.nca_assumes_linearity`). Every forwarded relay must be satisfied
-  in the finding -- they are not tox-specific, but they apply to the
-  TI calculation that depends on the PK data.
+  `pk.single_species_scaling` or `pk.rule_of_exponents_uncorrected`).
+  Every forwarded relay must be satisfied in the finding -- they are
+  not tox-specific, but they apply to the TI calculation that depends
+  on the PK data.
 - **Inventing a value for `noael_exposure_margin`.** This threshold is
   UNRESOLVED and program-specific. The CLI will refuse to apply it.
   Do not supply a value in prose or in a finding.

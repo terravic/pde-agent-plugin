@@ -18,7 +18,7 @@ def load_embeddings(run_dir: Path) -> tuple[scipy.sparse.csr_matrix, list[str]]:
 
     matrix = scipy.sparse.load_npz(prox_dir / "embeddings.npz")
 
-    with open(prox_dir / "embedding-ids.json") as fh:
+    with open(prox_dir / "embedding-ids.json", encoding="utf-8") as fh:
         ids: list[str] = json.load(fh)
 
     return matrix, ids

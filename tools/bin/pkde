@@ -1,4 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
-source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/env.sh"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ -f "$SCRIPT_DIR/env.sh" ]; then
+  source "$SCRIPT_DIR/env.sh"
+elif [ -f "$SCRIPT_DIR/../../bin/env.sh" ]; then
+  source "$SCRIPT_DIR/../../bin/env.sh"
+else
+  echo "pkde: could not locate env.sh relative to $SCRIPT_DIR" >&2
+  exit 127
+fi
 exec "${PKDE_PYTHON:-python3}" -m pkde.cli "$@"

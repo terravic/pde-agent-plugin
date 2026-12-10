@@ -59,7 +59,7 @@ def test_viewer_classification_covers_all_14_types() -> None:
         vtype, _ = _classify_viewer(filename)
         assert vtype == expected_vtype, f"Expected {expected_vtype} for {filename}, got {vtype}"
         seen_types.add(vtype)
-    assert len(seen_types) >= 13
+    assert len(seen_types) == 14
 
 
 def test_detect_domain_studio_covers_all_specialist_domains() -> None:
@@ -416,3 +416,26 @@ def test_host_system_theme_detection_across_platforms( monkeypatch ) -> None:
         lambda *a, **kw: SimpleNamespace(returncode=0, stdout="'prefer-light'\n"),
     )
     assert _detect_host_system_theme() == {"os_platform": "linux", "system_theme": "light"}
+
+    # 4. Windows (win32) via winreg AppsUseLightTheme
+    import sys
+    import types
+
+    monkeypatch.setattr("sys.platform", "win32")
+
+    class _FakeKey:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    fake_winreg = types.ModuleType("winreg")
+    fake_winreg.HKEY_CURRENT_USER = object()  # type: ignore[attr-defined]
+    fake_winreg.OpenKey = lambda *a, **kw: _FakeKey()  # type: ignore[attr-defined]
+    fake_winreg.QueryValueEx = lambda key, name: (1, 4)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "winreg", fake_winreg)
+    assert _detect_host_system_theme() == {"os_platform": "windows", "system_theme": "light"}
+
+    fake_winreg.QueryValueEx = lambda key, name: (0, 4)  # type: ignore[attr-defined]
+    assert _detect_host_system_theme() == {"os_platform": "windows", "system_theme": "dark"}

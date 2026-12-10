@@ -28,7 +28,7 @@
       --text-muted: #9A9895;
       --accent-primary: #ECE8E2;
       --accent-secondary: #9A9895;
-      --status-critical: #EF4444;
+      --status-critical: #F87171;
       --status-warning: #F59E0B;
       --status-critical-bg: rgba(239, 68, 68, 0.12);
       --status-warning-bg: rgba(245, 158, 11, 0.12);
@@ -48,7 +48,7 @@
       --text-muted: #575653;
       --accent-primary: #1C1917;
       --accent-secondary: #575653;
-      --status-critical: #DC2626;
+      --status-critical: #B91C1C;
       --status-warning: #B45309;
       --status-critical-bg: rgba(220, 38, 38, 0.08);
       --status-warning-bg: rgba(180, 83, 9, 0.08);
@@ -1241,22 +1241,22 @@
 
     <div class="topbar-controls">
       <nav class="mode-switcher" aria-label="View Mode">
-        <button type="button" class="mode-btn active" id="mode-btn-split" data-mode="split" onclick="setWorkspaceMode('split')">Split</button>
-        <button type="button" class="mode-btn" id="mode-btn-agentic" data-mode="agentic" onclick="setWorkspaceMode('agentic')">Agents</button>
-        <button type="button" class="mode-btn" id="mode-btn-science" data-mode="science" onclick="setWorkspaceMode('science')">Discovery <span class="badge-counter" id="badge-discovery-new">0</span></button>
-        <button type="button" class="mode-btn" id="mode-btn-telemetry" data-mode="telemetry" onclick="setWorkspaceMode('telemetry')">Telemetry <span class="badge-counter" id="badge-telemetry-new">0</span></button>
+        <button type="button" class="mode-btn active" id="mode-btn-split" data-mode="split" data-pkde-action="set-workspace-mode" data-pkde-arg="split">Split</button>
+        <button type="button" class="mode-btn" id="mode-btn-agentic" data-mode="agentic" data-pkde-action="set-workspace-mode" data-pkde-arg="agentic">Agents</button>
+        <button type="button" class="mode-btn" id="mode-btn-science" data-mode="science" data-pkde-action="set-workspace-mode" data-pkde-arg="science">Discovery <span class="badge-counter" id="badge-discovery-new">0</span></button>
+        <button type="button" class="mode-btn" id="mode-btn-telemetry" data-mode="telemetry" data-pkde-action="set-workspace-mode" data-pkde-arg="telemetry">Telemetry <span class="badge-counter" id="badge-telemetry-new">0</span></button>
       </nav>
       <div class="conn-badge" id="conn-badge" role="status" aria-live="polite">
         <span id="conn-text"></span>
       </div>
       <div class="theme-switcher" id="theme-selector" role="group" aria-label="Theme Mode">
-        <button type="button" class="theme-icon-btn" id="theme-btn-light" data-theme-mode="light" onclick="setThemeMode('light')" title="Light Theme" aria-label="Light Theme" aria-pressed="false">
+        <button type="button" class="theme-icon-btn" id="theme-btn-light" data-theme-mode="light" data-pkde-action="set-theme" data-pkde-arg="light" title="Light Theme" aria-label="Light Theme" aria-pressed="false">
           <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><line x1="12" y1="2" x2="12" y2="4"/><line x1="12" y1="20" x2="12" y2="22"/><line x1="4.93" y1="4.93" x2="6.34" y2="6.34"/><line x1="17.66" y1="17.66" x2="19.07" y2="19.07"/><line x1="2" y1="12" x2="4" y2="12"/><line x1="20" y1="12" x2="22" y2="12"/><line x1="4.93" y1="19.07" x2="6.34" y2="17.66"/><line x1="17.66" y1="6.34" x2="19.07" y2="4.93"/></svg>
         </button>
-        <button type="button" class="theme-icon-btn active" id="theme-btn-dark" data-theme-mode="dark" onclick="setThemeMode('dark')" title="Dark Theme" aria-label="Dark Theme" aria-pressed="true">
+        <button type="button" class="theme-icon-btn active" id="theme-btn-dark" data-theme-mode="dark" data-pkde-action="set-theme" data-pkde-arg="dark" title="Dark Theme" aria-label="Dark Theme" aria-pressed="true">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
         </button>
-        <button type="button" class="theme-icon-btn" id="theme-btn-system" data-theme-mode="system" onclick="setThemeMode('system')" title="System Theme" aria-label="System Theme" aria-pressed="false">
+        <button type="button" class="theme-icon-btn" id="theme-btn-system" data-theme-mode="system" data-pkde-action="set-theme" data-pkde-arg="system" title="System Theme" aria-label="System Theme" aria-pressed="false">
           <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2" ry="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
         </button>
       </div>
@@ -1273,10 +1273,10 @@
           <span id="graph-node-count" class="mono" style="color:var(--text-secondary);font-weight:400;font-size:11px;"></span>
         </div>
         <div class="toolbar-group">
-          <button type="button" class="mini-btn" id="btn-orient" onclick="toggleOrientation()" title="Transpose Orientation (t)">Transpose</button>
-          <button type="button" class="mini-btn" id="btn-zoom-in" onclick="zoomGraph(1.2)" title="Zoom In" aria-label="Zoom In">+</button>
-          <button type="button" class="mini-btn" id="btn-zoom-out" onclick="zoomGraph(0.83)" title="Zoom Out" aria-label="Zoom Out">-</button>
-          <button type="button" class="mini-btn" id="btn-fit-graph" onclick="fitGraphToScreen()" title="Fit to Screen (f)">Fit</button>
+          <button type="button" class="mini-btn" id="btn-orient" data-pkde-action="toggle-orientation" title="Transpose Orientation (t)">Transpose</button>
+          <button type="button" class="mini-btn" id="btn-zoom-in" data-pkde-action="zoom-graph" data-pkde-arg="1.2" title="Zoom In" aria-label="Zoom In">+</button>
+          <button type="button" class="mini-btn" id="btn-zoom-out" data-pkde-action="zoom-graph" data-pkde-arg="0.83" title="Zoom Out" aria-label="Zoom Out">-</button>
+          <button type="button" class="mini-btn" id="btn-fit-graph" data-pkde-action="fit-graph" title="Fit to Screen (f)">Fit</button>
         </div>
       </div>
 
@@ -1292,10 +1292,10 @@
       <div class="agent-bottom-dock">
         <h3 class="sr-only">Agent Inspector and Control Plane</h3>
         <nav class="subtab-bar" aria-label="Agent Inspector Tabs">
-          <button type="button" class="subtab-btn active" id="tab-btn-inspector" data-dock="inspector" onclick="switchDockTab('inspector')">Inspector</button>
-          <button type="button" class="subtab-btn" id="tab-btn-messages" data-dock="messages" onclick="switchDockTab('messages')">Events (<span id="msg-count">0</span>)</button>
-          <button type="button" class="subtab-btn" id="tab-btn-roles" data-dock="roles" onclick="switchDockTab('roles')">Roles</button>
-          <button type="button" class="subtab-btn" id="tab-btn-retros" data-dock="retros" onclick="switchDockTab('retros')">System (<span id="retro-count">0</span>)</button>
+          <button type="button" class="subtab-btn active" id="tab-btn-inspector" data-dock="inspector" data-pkde-action="switch-dock-tab" data-pkde-arg="inspector">Inspector</button>
+          <button type="button" class="subtab-btn" id="tab-btn-messages" data-dock="messages" data-pkde-action="switch-dock-tab" data-pkde-arg="messages">Events (<span id="msg-count">0</span>)</button>
+          <button type="button" class="subtab-btn" id="tab-btn-roles" data-dock="roles" data-pkde-action="switch-dock-tab" data-pkde-arg="roles">Roles</button>
+          <button type="button" class="subtab-btn" id="tab-btn-retros" data-dock="retros" data-pkde-action="switch-dock-tab" data-pkde-arg="retros">System (<span id="retro-count">0</span>)</button>
         </nav>
         <div class="dock-body" id="dock-inspector"></div>
         <div class="dock-body" id="dock-messages" style="display:none;"></div>
@@ -1308,9 +1308,9 @@
     <section class="right-pane" aria-labelledby="heading-discovery-pane">
       <h2 class="sr-only" id="heading-discovery-pane">Discovery Output and Studios</h2>
       <nav class="sci-tabs" aria-label="Discovery Views">
-        <button type="button" class="sci-tab active" id="scitab-btn-overview" data-scitab="overview" onclick="switchSciTab('overview')">Overview</button>
-        <button type="button" class="sci-tab" id="scitab-btn-findings" data-scitab="findings" onclick="switchSciTab('findings')">Findings</button>
-        <button type="button" class="sci-tab" id="scitab-btn-studio" data-scitab="studio" onclick="switchSciTab('studio')">Data Studio</button>
+        <button type="button" class="sci-tab active" id="scitab-btn-overview" data-scitab="overview" data-pkde-action="switch-sci-tab" data-pkde-arg="overview">Overview</button>
+        <button type="button" class="sci-tab" id="scitab-btn-findings" data-scitab="findings" data-pkde-action="switch-sci-tab" data-pkde-arg="findings">Findings</button>
+        <button type="button" class="sci-tab" id="scitab-btn-studio" data-scitab="studio" data-pkde-action="switch-sci-tab" data-pkde-arg="studio">Data Studio</button>
       </nav>
 
       <!-- Tab 1: Overview -->
@@ -1332,8 +1332,8 @@
             <span id="tele-full-count" class="mono" style="color:var(--text-secondary);font-weight:400;font-size:11px;">(0)</span>
           </div>
           <div class="toolbar-group">
-            <button type="button" class="tele-pause-pill" id="tele-full-pause-pill" onclick="resumeTelemetryStream()">[PAUSED] Resume</button>
-            <input type="text" class="tele-search" id="tele-full-search" aria-label="Filter telemetry events" placeholder="Filter events..." oninput="setTelemetrySearch(this.value)">
+            <button type="button" class="tele-pause-pill" id="tele-full-pause-pill" data-pkde-action="resume-telemetry">[PAUSED] Resume</button>
+            <input type="text" class="tele-search" id="tele-full-search" aria-label="Filter telemetry events" placeholder="Filter events...">
           </div>
         </div>
         <div class="subtab-bar" id="tele-full-filters"></div>
@@ -1348,15 +1348,15 @@
     <div class="tele-bar">
       <div class="tele-bar-left">
         <span class="tele-title">Telemetry (<span id="tele-drawer-count">0</span>)</span>
-        <button type="button" class="tele-ticker-preview" id="tele-ticker-preview" onclick="setTelemetryDrawerState('console')">No events recorded.</button>
+        <button type="button" class="tele-ticker-preview" id="tele-ticker-preview" data-pkde-action="tele-drawer" data-pkde-arg="console">No events recorded.</button>
         <div class="tele-filters" id="tele-drawer-filters"></div>
-        <button type="button" class="tele-pause-pill" id="tele-drawer-pause-pill" onclick="resumeTelemetryStream()">[PAUSED] Resume</button>
+        <button type="button" class="tele-pause-pill" id="tele-drawer-pause-pill" data-pkde-action="resume-telemetry">[PAUSED] Resume</button>
       </div>
       <div class="toolbar-group">
-        <input type="text" class="tele-search" id="tele-drawer-search" aria-label="Filter live telemetry" placeholder="Filter..." oninput="setTelemetrySearch(this.value)">
-        <button type="button" class="mini-btn" id="btn-tele-ticker" onclick="setTelemetryDrawerState('ticker')">Ticker</button>
-        <button type="button" class="mini-btn active" id="btn-tele-console" onclick="setTelemetryDrawerState('console')">Console</button>
-        <button type="button" class="mini-btn" id="btn-tele-full" onclick="setWorkspaceMode('telemetry')">Full View</button>
+        <input type="text" class="tele-search" id="tele-drawer-search" aria-label="Filter live telemetry" placeholder="Filter...">
+        <button type="button" class="mini-btn" id="btn-tele-ticker" data-pkde-action="tele-drawer" data-pkde-arg="ticker">Ticker</button>
+        <button type="button" class="mini-btn active" id="btn-tele-console" data-pkde-action="tele-drawer" data-pkde-arg="console">Console</button>
+        <button type="button" class="mini-btn" id="btn-tele-full" data-pkde-action="set-workspace-mode" data-pkde-arg="telemetry">Full View</button>
       </div>
     </div>
     <div class="tele-drawer-body" id="tele-drawer-stream"></div>
@@ -1394,8 +1394,15 @@
           seriesDanger: '#E11D48',
           seriesMuted: '#575653',
           fillAlpha: 'rgba(13, 148, 136, 0.22)',
-          critical: '#DC2626',
+          critical: '#B91C1C',
           warning: '#B45309',
+          nodeText: {
+            teal: '#0F766E',
+            indigo: '#4338CA',
+            emerald: '#047857',
+            amber: '#B45309',
+            rose: '#BE123C'
+          },
           monoScale: ['#0D9488', '#4F46E5', '#059669', '#D97706', '#E11D48']
         });
       }
@@ -1413,8 +1420,15 @@
         seriesDanger: '#E11D48',
         seriesMuted: '#9A9895',
         fillAlpha: 'rgba(13, 148, 136, 0.24)',
-        critical: '#E11D48',
-        warning: '#D97706',
+        critical: '#F87171',
+        warning: '#F59E0B',
+        nodeText: {
+          teal: '#2DD4BF',
+          indigo: '#93C5FD',
+          emerald: '#34D399',
+          amber: '#FBBF24',
+          rose: '#FDA4AF'
+        },
         monoScale: ['#0D9488', '#4F46E5', '#059669', '#D97706', '#E11D48']
       });
     }
@@ -1439,24 +1453,33 @@
       return '';
     }
 
-    function agentNodeColor(agent, theme) {
-      if (!agent) return theme.teal;
+    function agentNodeRoleKey(agent) {
+      if (!agent) return 'teal';
       const crit = isCriticalState(agent.state) || (agent.validation && agent.validation.result === 'fail');
-      if (crit) return theme.rose;
+      if (crit) return 'rose';
       const warn = isWarningState(agent.state) || agent.correction_cycle > 0;
-      if (warn) return theme.amber;
+      if (warn) return 'amber';
       const role = String(agent.role || agent.id || '').toLowerCase();
       const cat = String(agent.category || '').toLowerCase();
       if (role.includes('science-program-lead') || role.includes('head-of-discovery') || cat.includes('leadership') || cat.includes('orchestrator')) {
-        return theme.indigo;
+        return 'indigo';
       }
       if (role.includes('hypex') || cat.includes('hypothesis')) {
-        return theme.amber;
+        return 'amber';
       }
       if (role.includes('operations-controller') || role.includes('validator') || role.includes('reviewer') || role.includes('bootstrapper') || role.includes('curator') || cat.includes('governance') || cat.includes('operations')) {
-        return theme.emerald;
+        return 'emerald';
       }
-      return theme.teal;
+      return 'teal';
+    }
+
+    function agentNodeColor(agent, theme) {
+      return theme[agentNodeRoleKey(agent)] || theme.teal;
+    }
+
+    function agentNodeTextColor(agent, theme) {
+      const key = agentNodeRoleKey(agent);
+      return (theme.nodeText && theme.nodeText[key]) || theme.textPrimary;
     }
 
     /* =========================================================================
@@ -1692,6 +1715,7 @@
         const crit = isCriticalState(a.state) || (a.validation && a.validation.result === 'fail');
         const warn = !crit && (isWarningState(a.state) || a.correction_cycle > 0);
         const nodeCol = agentNodeColor(a, theme);
+        const nodeTextCol = agentNodeTextColor(a, theme);
         const strokeCol = (isSelected || crit || warn) ? nodeCol : nodeCol;
         const strokeOp = (isSelected || crit || warn) ? '1.0' : '0.65';
         const strokeW = isSelected ? 2.2 : ((crit || warn) ? 1.8 : 1.25);
@@ -1706,7 +1730,7 @@
                   fill="${theme.surface}" stroke="${strokeCol}" stroke-opacity="${strokeOp}" stroke-width="${strokeW}" />
             <rect x="${n.px}" y="${n.py}" width="5" height="${NODE_H}" rx="3" fill="${nodeCol}" />
             <text x="${n.px + 14}" y="${n.py + 23}" fill="${theme.textPrimary}" font-family="DM Sans, sans-serif" font-size="11.5" font-weight="600">${escapeHtml(titleShort)}</text>
-            <text x="${n.px + 14}" y="${n.py + 42}" fill="${nodeCol}" font-family="IBM Plex Mono, monospace" font-size="10" font-weight="600">${escapeHtml(woBadge)}${escapeHtml(errorFlag)}</text>
+            <text x="${n.px + 14}" y="${n.py + 42}" fill="${nodeTextCol}" font-family="IBM Plex Mono, monospace" font-size="10" font-weight="600">${escapeHtml(woBadge)}${escapeHtml(errorFlag)}</text>
             <text x="${n.px + 14}" y="${n.py + 58}" fill="${theme.textSecondary}" font-family="IBM Plex Mono, monospace" font-size="9.5">${skillsCount} skills${a.run_id ? ' . ' + escapeHtml(a.run_id) : ''}</text>
           </g>
         `);
@@ -2367,9 +2391,9 @@
             <div class="viewer-stage-box" id="active-viewer-box"></div>
 
             <div class="provenance-tabs">
-              <button class="mini-btn active" onclick="showProvPane('analysis', this)">Analysis (.analysis.json)</button>
-              <button class="mini-btn" onclick="showProvPane('meta', this)">Provenance (.meta.json)</button>
-              <button class="mini-btn" onclick="showProvPane('raw', this)">Raw Data (${escapeHtml(art.name)})</button>
+              <button type="button" class="mini-btn active" data-pkde-action="show-prov-pane" data-pkde-arg="analysis">Analysis (.analysis.json)</button>
+              <button type="button" class="mini-btn" data-pkde-action="show-prov-pane" data-pkde-arg="meta">Provenance (.meta.json)</button>
+              <button type="button" class="mini-btn" data-pkde-action="show-prov-pane" data-pkde-arg="raw">Raw Data (${escapeHtml(art.name)})</button>
             </div>
             <div class="prov-json-box" id="prov-pane-content"></div>
           </div>
@@ -2430,8 +2454,8 @@
       if (ctrl && studio && !['structure_3d', 'docking_3d', 'sdf_3d'].includes(vtype)) {
         ctrl.innerHTML = `
           <div style="display:flex;gap:6px;align-items:center;">
-            <button class="mini-btn ${!forceRawJsonMode ? 'active' : ''}" onclick="toggleStudioRawMode(false)">Visual</button>
-            <button class="mini-btn ${forceRawJsonMode ? 'active' : ''}" onclick="toggleStudioRawMode(true)">Raw JSON</button>
+            <button type="button" class="mini-btn ${!forceRawJsonMode ? 'active' : ''}" data-pkde-action="toggle-studio-raw" data-pkde-arg="false">Visual</button>
+            <button type="button" class="mini-btn ${forceRawJsonMode ? 'active' : ''}" data-pkde-action="toggle-studio-raw" data-pkde-arg="true">Raw JSON</button>
           </div>
         `;
       }
@@ -2587,7 +2611,7 @@
           return `<line x1="${cx}" y1="${cy}" x2="${ex.toFixed(1)}" y2="${ey.toFixed(1)}" stroke="${theme.border}"/>
                   <text x="${lx.toFixed(1)}" y="${ly.toFixed(1)}" text-anchor="middle" dominant-baseline="middle" font-family="IBM Plex Mono, monospace" font-size="10.5" fill="${theme.textSecondary}">${escapeHtml(String(p[2]))}</text>`;
         }).join('');
-        const dots = pts.map(p => `<circle cx="${p[0].toFixed(1)}" cy="${p[1].toFixed(1)}" r="5" fill="${p[4]}" stroke="${theme.surface}" stroke-width="1.5"><title>${escapeHtml(String(p[2]))}: ${p[3]}</title></circle>`).join('');
+        const dots = pts.map(p => `<circle cx="${p[0].toFixed(1)}" cy="${p[1].toFixed(1)}" r="5" fill="${escapeHtml(String(p[4]))}" stroke="${theme.surface}" stroke-width="1.5"><title>${escapeHtml(String(p[2]))}: ${escapeHtml(String(p[3]))}</title></circle>`).join('');
         container.innerHTML = `<svg viewBox="0 0 ${w} ${h}" style="width:100%;height:100%;background:transparent;">
           <text x="${w / 2}" y="22" text-anchor="middle" font-family="DM Sans, sans-serif" font-size="13" font-weight="600" fill="${theme.textPrimary}">${escapeHtml(String(title))}</text>
           ${rings}${axes}
@@ -3262,8 +3286,8 @@
                     <strong>${escapeHtml(idea.title || idea.id || 'Hypothesis')}</strong>
                     <br><span style="font-size:11px;color:var(--text-secondary);">${escapeHtml((idea.prose && idea.prose.summary) || idea.summary || idea.mechanism || '')}</span>
                   </td>
-                  <td><strong>${elo}</strong></td>
-                  <td>${won}-${lost}</td>
+                  <td><strong>${escapeHtml(elo)}</strong></td>
+                  <td>${escapeHtml(won)}-${escapeHtml(lost)}</td>
                   <td><code>${escapeHtml(op)}</code></td>
                 </tr>`;
               }).join('')}
@@ -4129,10 +4153,10 @@
       if (ctrl) {
         ctrl.innerHTML = `
           <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
-            <button class="mini-btn active" onclick="set3DStyle('cartoon')">Cartoon</button>
-            <button class="mini-btn" onclick="set3DStyle('stick')">Stick</button>
-            <button class="mini-btn" onclick="set3DStyle('sphere')">Sphere</button>
-            <button class="mini-btn" onclick="toggle3DRenderEngine()">Renderer: ${window.__FORCE_SOFTWARE_3D__ ? 'Software 3D' : 'Auto'}</button>
+            <button type="button" class="mini-btn active" data-pkde-action="set-3d-style" data-pkde-arg="cartoon">Cartoon</button>
+            <button type="button" class="mini-btn" data-pkde-action="set-3d-style" data-pkde-arg="stick">Stick</button>
+            <button type="button" class="mini-btn" data-pkde-action="set-3d-style" data-pkde-arg="sphere">Sphere</button>
+            <button type="button" class="mini-btn" data-pkde-action="toggle-3d-engine">Renderer: ${window.__FORCE_SOFTWARE_3D__ ? 'Software 3D' : 'Auto'}</button>
           </div>
         `;
       }
@@ -4210,7 +4234,7 @@
       if (ctrl) {
         ctrl.innerHTML = `
           <div style="display:flex;gap:6px;align-items:center;">
-            <button class="mini-btn" onclick="toggle3DRenderEngine()">Renderer: ${window.__FORCE_SOFTWARE_3D__ ? 'Software 3D' : 'Auto'}</button>
+            <button type="button" class="mini-btn" data-pkde-action="toggle-3d-engine">Renderer: ${window.__FORCE_SOFTWARE_3D__ ? 'Software 3D' : 'Auto'}</button>
           </div>
         `;
       }
@@ -4283,7 +4307,7 @@
       if (ctrl) {
         ctrl.innerHTML = `
           <div style="display:flex;gap:6px;align-items:center;">
-            <button class="mini-btn" onclick="toggle3DRenderEngine()">Renderer: ${window.__FORCE_SOFTWARE_3D__ ? 'Software 3D' : 'Auto'}</button>
+            <button type="button" class="mini-btn" data-pkde-action="toggle-3d-engine">Renderer: ${window.__FORCE_SOFTWARE_3D__ ? 'Software 3D' : 'Auto'}</button>
           </div>
         `;
       }
@@ -4531,9 +4555,12 @@
         if (messages.length > 0) {
           const latest = messages[messages.length - 1];
           tickerEl.innerHTML = `<span class="tele-tag ${_teleTagClass(latest.tag, latest.level)}" style="margin-right:6px;">${escapeHtml(latest.tag || 'EVENT')}</span><strong>${escapeHtml(latest.sender)} -&gt; ${escapeHtml(latest.recipient)}:</strong> ${escapeHtml(latest.summary)}`;
-          tickerEl.onclick = () => navigateTelemetryEvent(latest.id || '');
+          tickerEl.setAttribute('data-pkde-action', 'nav-telemetry');
+          tickerEl.setAttribute('data-pkde-arg', latest.id || '');
         } else {
           tickerEl.textContent = 'No events recorded.';
+          tickerEl.setAttribute('data-pkde-action', 'tele-drawer');
+          tickerEl.setAttribute('data-pkde-arg', 'console');
         }
       }
 
@@ -4753,15 +4780,17 @@
 
     function resolveSystemTheme() {
       try {
-        if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
-          return 'dark';
+        if (window.matchMedia) {
+          if (window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            return 'dark';
+          }
+          if (window.matchMedia('(prefers-color-scheme: light)').matches) {
+            return 'light';
+          }
         }
         const env = (window.__PKDE_BUNDLE__ && window.__PKDE_BUNDLE__.agent_system && window.__PKDE_BUNDLE__.agent_system.environment) || {};
         if (env.system_theme === 'dark' || env.system_theme === 'light') {
           return env.system_theme;
-        }
-        if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) {
-          return 'light';
         }
       } catch (_e) {}
       return 'dark';
@@ -4994,7 +5023,27 @@
         else if (action === 'split-agent') { setWorkspaceMode('split'); selectAgentNode(arg); }
         else if (action === 'split-finding') { setWorkspaceMode('split'); openFindingByPath(arg); }
         else if (action === 'split-artifact') { setWorkspaceMode('split'); openArtifactByPath(arg); }
+        else if (action === 'set-workspace-mode') setWorkspaceMode(arg);
+        else if (action === 'set-theme') setThemeMode(arg);
+        else if (action === 'toggle-orientation') toggleOrientation();
+        else if (action === 'zoom-graph') zoomGraph(parseFloat(arg) || 1.0);
+        else if (action === 'fit-graph') fitGraphToScreen();
+        else if (action === 'switch-dock-tab') switchDockTab(arg);
+        else if (action === 'switch-sci-tab') switchSciTab(arg);
+        else if (action === 'resume-telemetry') resumeTelemetryStream();
+        else if (action === 'tele-drawer') setTelemetryDrawerState(arg);
+        else if (action === 'show-prov-pane') showProvPane(arg, el);
+        else if (action === 'toggle-studio-raw') toggleStudioRawMode(arg === 'true');
+        else if (action === 'set-3d-style') set3DStyle(arg);
+        else if (action === 'toggle-3d-engine') toggle3DRenderEngine();
       }
+
+      ['tele-full-search', 'tele-drawer-search'].forEach(id => {
+        const inputEl = document.getElementById(id);
+        if (inputEl) {
+          inputEl.addEventListener('input', (e) => setTelemetrySearch(e.target.value));
+        }
+      });
 
       document.addEventListener('click', (e) => {
         const target = e.target && typeof e.target.closest === 'function'
@@ -5059,6 +5108,8 @@
         es.onopen = () => {
           const b = document.getElementById('conn-badge');
           if (b) b.classList.remove('error');
+          const txt = document.getElementById('conn-text');
+          if (txt) txt.textContent = 'LIVE SSE';
         };
         es.onmessage = (ev) => {
           try {

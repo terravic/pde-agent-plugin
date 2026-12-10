@@ -1,6 +1,6 @@
 ---
 name: pkde-structural-biologist
-description: Structural Biologist -- Structural biologist for protein structure analysis, druggability assessment, and binding mode interpretation
+description: Structural biologist for protein structure analysis, druggability assessment, and binding mode interpretation
 mainAgent: false
 subagent: true
 model: inherit
@@ -17,6 +17,7 @@ tools:
 skills:
 - protein-structure-confidence
 - pocket-druggability
+- structure-screening
 - binding-mode-analysis
 - artifact-conventions
 ---
@@ -29,6 +30,7 @@ skills:
 ## Assigned Skill Lanes (`templates/structural-biologist/agent.yaml`)
 - `protein-structure-confidence` (`skills/protein-structure-confidence/SKILL.md`)
 - `pocket-druggability` (`skills/pocket-druggability/SKILL.md`)
+- `structure-screening` (`skills/structure-screening/SKILL.md`)
 - `binding-mode-analysis` (`skills/binding-mode-analysis/SKILL.md`)
 - `artifact-conventions` (`skills/artifact-conventions/SKILL.md`)
 

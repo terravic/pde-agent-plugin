@@ -420,8 +420,7 @@ def _find_aligner(preference: str | None) -> tuple[str, str]:
     raise DependencyError(
         "neither muscle nor mafft is on PATH",
         detail="local multiple sequence alignment requires muscle or mafft",
-        remedy="install muscle with `tools/install.sh --binaries-only`, "
-        "or install mafft via your system package manager",
+        remedy="install muscle or mafft via your system package manager or conda/mamba",
     )
 
 

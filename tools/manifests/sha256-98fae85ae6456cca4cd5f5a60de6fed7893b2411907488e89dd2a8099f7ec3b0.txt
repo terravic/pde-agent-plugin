@@ -1,0 +1,93 @@
+# pkde environment manifest
+# The sha256 of this file is ENV_VERSION, the value stamped into every
+# artifact sidecar. It holds no timestamp and no absolute path, so the
+# same environment hashes the same on any day in any container.
+
+[interpreter]
+python	3.13.18	x86_64
+
+[packages]
+annotated-types==0.8.0
+anyio==4.15.1
+attrs==26.1.0
+biopython==1.88
+certifi==2026.7.22
+cffi==2.1.1
+charset-normalizer==3.5.2
+click==8.5.0
+cloudpickle==3.1.2
+contourpy==1.4.0
+cryptography==50.0.2
+cycler==0.12.1
+fonttools==4.66.1
+gemmi==0.7.5
+h11==0.16.0
+httpcore==1.0.9
+httpcore2==2.13.1
+httpx==0.28.1
+httpx2==2.13.1
+idna==3.20
+iniconfig==2.3.1
+Jinja2==3.1.6
+joblib==1.6.0
+jsonpath-ng==1.9.1
+jsonschema==4.26.0
+jsonschema-specifications==2025.9.1
+kiwisolver==1.5.1
+MarkupSafe==3.0.4
+matplotlib==3.11.2
+mcp==2.3.0
+mcp-types==2.3.0
+mistune==3.3.4
+narwhals==2.26.0
+networkx==3.7
+numpy==2.5.3
+opentelemetry-api==1.42.1
+packaging==26.3
+pandas==3.0.6
+pillow==13.0.0
+pkde-agent-plugin==0.3.0
+pluggy==1.6.0
+prox==0.1.0
+PubChemPy==1.0.5
+pycparser==3.0
+pydantic==2.13.5
+pydantic_core==2.46.5
+Pygments==2.21.0
+PyJWT==2.15.1
+pyparsing==3.3.3
+pytest==9.1.1
+pytest-asyncio==1.4.0
+python-dateutil==2.9.0.post0
+python-multipart==0.0.32
+PyYAML==6.0.3
+rdkit==2026.3.6
+referencing==0.37.0
+requests==2.34.2
+rpds-py==2026.9.1
+scikit-learn==1.9.1
+scipy==1.18.1
+six==1.17.0
+sse-starlette==3.5.0
+starlette==1.7.0
+threadpoolctl==3.7.0
+truststore==0.10.4
+typing-inspection==0.4.4
+typing_extensions==4.16.0
+urllib3==2.8.0
+uvicorn==0.54.0
+zstandard==0.25.0
+
+[binaries]
+elo	1dc0d2ebcc27f22dbd7b5be61bd9d8ff66f95650e27cdd23a40ec2647c554a7e	705
+hypex	ce8b12bcfbaf8264cccc2f0d968f74072c24343dedde349d93793ae9fb50ab30	901
+pkde	ef98cfe52a2acf4423fd10e6dd37fb74edf03f16daa93e24ea9d17642e74ee47	387
+prox	32a65c6b3d9f3397ff3b64c625286494a3d1d8131f404130ad0cbdc159e92fc7	712
+arch/darwin-amd64/elo	8135650f6ca3dae25f8916676e82124ef21ddba915b40c8427dce871fc02b593	3468448
+arch/darwin-amd64/hypex	2a67bc3e21d0f26539e8449f6267b0ae10647ecd604bb5daa58aade1f0f4946f	4834128
+arch/darwin-arm64/elo	6c1500edbe5ba0c5fb7a6b4a850bc5ba8a24534537ef7dd7579c37bceafb70eb	3280978
+arch/darwin-arm64/hypex	b1543a5f30059a29fdf1013b13eedeb445e3477852934b5110633193f4341598	4545842
+arch/linux-amd64/elo	a4e4b6dfca331144784b99ac90bb23a0bd44468bd8992be940c87c8ecd99b79b	3371134
+arch/linux-amd64/hypex	0cc7c5cd8376c3b8bf20bfca445649700fcfb9f0cb342877db18f38a1a6250c0	4731004
+arch/linux-arm64/elo	56b44b4173b31ed740c68a01330d5a897c1519e2dd5ff4ca7d5b0c3d5f039d41	3211390
+arch/linux-arm64/hypex	91b91f96679bfab51bd8e4b374f3507ea37f47f279604e310d5fd3d169dbd7e2	4456572

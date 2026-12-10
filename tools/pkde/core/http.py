@@ -51,64 +51,110 @@ DEFAULT_MAX_RESPONSE_BYTES = 100 * 1024 * 1024  # 100 MB
 # Note: max_response_bytes=0 rejects all responses (including empty ones)
 # because Layer 2 checks ``total > 0`` after the first chunk.
 DEFAULT_CHUNK_SIZE = 8192
+MAX_RETRY_AFTER_SECONDS = 120.0
 
 USER_AGENT = "pkde-cli/1.0 (+pharmakon-discovery-engine)"
 
 _RETRY_STATUS = {429, 500, 502, 503, 504}
 
 
-def _resolve_pace_dir() -> tuple[Path, str]:
-    """Resolve the pacing directory with a three-tier fallback.
+def is_offline() -> bool:
+    """True when PKDE_OFFLINE explicitly disables outbound HTTP."""
+    return os.environ.get("PKDE_OFFLINE", "").strip().lower() in ("1", "true", "yes")
 
-    Returns (path, tier) where tier is one of:
-    - "shared" -- cross-container coordination via env var or shared volume
-    - "local" -- container-local (~/.cache/pkde/pace)
-    - "memory" -- in-process only (no disk pacing)
 
-    Always completes without raising -- even when
-    ``PKDE_PACE_REQUIRE_SHARED=1`` is set and no shared tier is found.
-    The strict-mode check is deferred to :func:`_pace` so that the CLI
-    (including ``pkde doctor``) can import this module without crashing.
+def _can_create_dir(path: Path) -> bool:
+    """Return True if *path* is a writable dir or its nearest existing ancestor is."""
+    if path.exists():
+        return path.is_dir() and is_safe_to_open(path) and os.access(path, os.W_OK)
+    for parent in path.parents:
+        if parent.exists():
+            return parent.is_dir() and os.access(parent, os.W_OK)
+    return False
+
+
+def resolve_pace_state(*, create: bool = True) -> tuple[Path, str, str | None]:
+    """Resolve the pacing directory without import-time filesystem side effects.
+
+    Returns ``(path, tier, error_detail)`` where *tier* is one of:
+    - ``"shared"``  -- cross-container coordination via env var or existing project volume
+    - ``"local"``   -- container-local (``~/.cache/pkde/pace``)
+    - ``"memory"``  -- in-process only (no disk flock pacing)
+    - ``"invalid"`` -- explicit ``PKDE_PACE_DIR`` is misconfigured/unwritable (fail closed)
     """
-    # Tier 1: explicit env var override
-    env_path = os.environ.get("PKDE_PACE_DIR", "")
+    # Tier 1: explicit env var override (fail closed on misconfiguration).
+    env_path = os.environ.get("PKDE_PACE_DIR", "").strip()
     if env_path:
-        p = Path(env_path)
+        p = Path(env_path).expanduser()
+        if p.is_symlink():
+            return p, "invalid", f"PKDE_PACE_DIR is a symlink: {p}"
+        if create:
+            try:
+                p.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                return p, "invalid", f"PKDE_PACE_DIR cannot be created ({exc})"
+            if not (p.is_dir() and is_safe_to_open(p) and os.access(p, os.W_OK)):
+                return p, "invalid", f"PKDE_PACE_DIR is not a writable directory: {p}"
+        else:
+            if not _can_create_dir(p):
+                return p, "invalid", f"PKDE_PACE_DIR is not a writable directory: {p}"
+        if fcntl is None:
+            return p, "memory", "fcntl flock is unavailable on this platform"
+        return p, "shared", None
+
+    # Tier 2: shared project volume (only when a .pkde project directory already exists;
+    # never creates a stray .pkde/ directory in an arbitrary CWD such as a repo root).
+    shared: Path | None = None
+    proj_env = os.environ.get("PKDE_PROJECT", "").strip()
+    if proj_env:
+        proj_pkde = Path(proj_env).expanduser() / ".pkde"
+        if proj_pkde.is_dir():
+            shared = proj_pkde / "scratchpad" / "pace"
+    elif Path(".pkde").is_dir():
+        shared = Path(".pkde/scratchpad/pace")
+
+    if shared is not None:
+        if create:
+            try:
+                shared.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                pass
+            else:
+                if shared.is_dir() and is_safe_to_open(shared):
+                    if fcntl is None:
+                        return shared, "memory", "fcntl flock is unavailable on this platform"
+                    return shared, "shared", None
+        elif _can_create_dir(shared):
+            if fcntl is None:
+                return shared, "memory", "fcntl flock is unavailable on this platform"
+            return shared, "shared", None
+
+    # Tier 3: container-local (~/.cache/pkde/pace)
+    local = Path.home() / ".cache" / "pkde" / "pace"
+    if create:
         try:
-            p.mkdir(parents=True, exist_ok=True)
+            local.mkdir(parents=True, exist_ok=True)
         except OSError:
             pass
         else:
-            if p.is_dir():
-                return p, "shared"
-            # PKDE_PACE_DIR exists as a file -- misconfiguration; fall through
-            # and let ``pkde doctor`` show the resolved tier.
-
-    # Tier 2: shared project volume (shared project default)
-    shared = Path(".pkde/scratchpad/pace")
-    try:
-        shared.mkdir(parents=True, exist_ok=True)
-        return shared, "shared"
-    except OSError:
-        pass
-
-    # Tier 3: container-local (today's behavior)
-    local = Path.home() / ".cache" / "pkde" / "pace"
-    try:
-        local.mkdir(parents=True, exist_ok=True)
-        return local, "local"
-    except OSError:
-        pass
+            if local.is_dir() and is_safe_to_open(local):
+                if fcntl is None:
+                    return local, "memory", "fcntl flock is unavailable on this platform"
+                return local, "local", None
+    elif _can_create_dir(local):
+        if fcntl is None:
+            return local, "memory", "fcntl flock is unavailable on this platform"
+        return local, "local", None
 
     # Tier 4: no disk pacing possible
-    return local, "memory"
+    return local, "memory", None
 
 
-_PACE_DIR, _PACE_TIER = _resolve_pace_dir()
+def _resolve_pace_dir() -> tuple[Path, str]:
+    """Compatibility helper returning ``(path, tier)``."""
+    path, tier, _ = resolve_pace_state(create=True)
+    return path, tier
 
-# Strict-mode flag: deferred from _resolve_pace_dir() so the import
-# succeeds and ``pkde doctor`` can report the resolved tier.
-_PACE_SHARED_REQUIRED = os.environ.get("PKDE_PACE_REQUIRE_SHARED", "") == "1"
 
 # In-process fallback when disk pacing is unavailable.
 _last_call: dict[str, float] = {}
@@ -137,8 +183,10 @@ def _sanitize_url(url: str) -> str:
     try:
         parts = urlsplit(url)
         if parts.username or parts.password:
-            # Rebuild netloc without credentials.
+            # Rebuild netloc without credentials, preserving IPv6 brackets.
             host = parts.hostname or ""
+            if ":" in host and not host.startswith("["):
+                host = f"[{host}]"
             if parts.port:
                 host = f"{host}:{parts.port}"
             url = urlunsplit(
@@ -151,7 +199,7 @@ def _sanitize_url(url: str) -> str:
 
 
 def _sanitize_text(text: str) -> str:
-    """Redact credentials that may appear in error response bodies.
+    """Redact credentials that may appear in error response bodies or exceptions.
 
     Applies ``_sanitize_url`` to any URL-like substrings and scrubs
     ``_SENSITIVE_PARAMS`` patterns even when they appear outside a URL
@@ -159,7 +207,7 @@ def _sanitize_text(text: str) -> str:
     """
     # Redact any embedded URLs with authority credentials.
     text = re.sub(
-        r"https?://[^\s\"'<>]+",
+        r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s\"'<>]+",
         lambda m: _sanitize_url(m.group(0)),
         text,
     )
@@ -183,8 +231,8 @@ def _require_requests():
 _network_forbidden: str | None = None
 
 
-def forbid_network(reason: str) -> None:
-    """Latch this process offline for the rest of the invocation."""
+def forbid_network(reason: str | None) -> None:
+    """Latch this process offline (or clear with ``None``)."""
     global _network_forbidden
     _network_forbidden = reason
 
@@ -209,33 +257,60 @@ def _pace(url: str, qps: float) -> None:
     """
     if qps <= 0:
         return
-    if _PACE_SHARED_REQUIRED and _PACE_TIER != "shared":
+    shared_required = os.environ.get("PKDE_PACE_REQUIRE_SHARED", "").strip() == "1"
+    pace_dir, pace_tier, pace_err = resolve_pace_state(create=True)
+    if pace_tier == "invalid":
+        raise Refusal(
+            "PKDE_PACE_DIR is invalid or unwritable",
+            detail=pace_err or f"path: {pace_dir}",
+            remedy="set PKDE_PACE_DIR to a writable directory or unset it",
+        )
+    if shared_required and pace_tier != "shared":
+        detail = f"Resolved tier: {pace_tier}, path: {pace_dir}"
+        if pace_err:
+            detail = f"{detail} ({pace_err})"
         raise Refusal(
             "PKDE_PACE_REQUIRE_SHARED is set but pacing is not using a shared path",
-            detail=f"Resolved tier: {_PACE_TIER}, path: {_PACE_DIR}",
-            remedy="set PKDE_PACE_DIR to a shared path or ensure "
-            ".pkde/scratchpad is writable",
+            detail=detail,
+            remedy="set PKDE_PACE_DIR to a writable shared directory on a "
+            "flock-capable host or ensure .pkde/scratchpad is writable",
         )
     host = urlparse(url).hostname or ""
     interval = 1.0 / qps
-    if _PACE_TIER == "memory":
+    if pace_tier == "memory":
         _pace_memory(host, interval)
         return
     try:
-        _pace_disk(host, interval)
-    except OSError:
+        _pace_disk(pace_dir, host, interval, fail_closed=shared_required)
+    except OSError as exc:
+        if shared_required:
+            raise Refusal(
+                "shared disk pacing failed while PKDE_PACE_REQUIRE_SHARED=1",
+                detail=f"{pace_dir}: {exc}",
+                remedy="verify PKDE_PACE_DIR permissions and filesystem locking support",
+            ) from exc
         _pace_memory(host, interval)
 
 
-def _pace_disk(host: str, interval: float) -> None:
+def _pace_disk(
+    pace_dir: Path,
+    host: str,
+    interval: float,
+    *,
+    fail_closed: bool = False,
+) -> None:
     """Disk-based pacing with flock for cross-invocation coordination."""
     if fcntl is None:
+        if fail_closed:
+            raise OSError("fcntl flock is unavailable on this platform")
         _pace_memory(host, interval)
         return
-    pace_file = _PACE_DIR / host.replace(":", "_")
+    pace_file = pace_dir / host.replace(":", "_")
 
-    # Refuse to open symlinks -- fall back to memory pacing.
+    # Refuse to open symlinks -- fail closed in strict shared mode, else memory fallback.
     if not is_safe_to_open(pace_file):
+        if fail_closed:
+            raise OSError(f"refusing to open symlink pace file: {pace_file}")
         _pace_memory(host, interval)
         return
 
@@ -244,7 +319,7 @@ def _pace_disk(host: str, interval: float) -> None:
     # complementing the is_safe_to_open belt-and-suspenders pre-check above.
     open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(str(pace_file), open_flags, 0o644)
-    with os.fdopen(fd, "r+") as f:
+    with os.fdopen(fd, "r+", encoding="utf-8") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
         try:
             f.seek(0)
@@ -326,14 +401,22 @@ def request(
                 "endpoint being reachable"
             ),
         )
+    if is_offline():
+        raise EndpointUnavailable(
+            f"outbound HTTP blocked by PKDE_OFFLINE for {method} {_sanitize_url(url)}",
+            detail="PKDE_OFFLINE is enabled",
+            remedy="unset PKDE_OFFLINE to allow external API requests",
+        )
     lib = _require_requests()
     last_detail = ""
     last_status: int | None = None
     kwargs["stream"] = True
 
-    # Inject default User-Agent unless the caller supplied one.
-    headers = kwargs.pop("headers", None) or {}
-    headers.setdefault("User-Agent", USER_AGENT)
+    # Inject default User-Agent without mutating caller's dict or duplicating casing.
+    raw_headers = kwargs.pop("headers", None)
+    headers = dict(raw_headers) if raw_headers else {}
+    if not any(k.lower() == "user-agent" for k in headers):
+        headers["User-Agent"] = USER_AGENT
     kwargs["headers"] = headers
 
     for attempt in range(1, max_attempts + 1):
@@ -392,7 +475,7 @@ def request(
         except Exception as exc:  # transport-level (connect or stream)
             if response is not None:
                 response.close()
-            last_detail = _sanitize_url(f"{type(exc).__name__}: {exc}")
+            last_detail = _sanitize_text(f"{type(exc).__name__}: {exc}")
             last_status = None
             if attempt == max_attempts:
                 raise EndpointUnavailable(
@@ -418,10 +501,11 @@ def request(
                         "run `pkde doctor`"
                     ),
                 )
+            ra = (retry_after or "").strip()
             delay = (
-                float(retry_after)
-                if retry_after and retry_after.isdigit()
-                else backoff**attempt
+                min(float(ra), MAX_RETRY_AFTER_SECONDS)
+                if ra.isascii() and ra.isdigit()
+                else min(backoff**attempt, MAX_RETRY_AFTER_SECONDS)
             )
             time.sleep(delay)
             continue

@@ -64,7 +64,7 @@ INFRA_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 # Tags whose content is considered intentional technical content.
 # Matches inside these tags are classified as low severity.
 CODE_BLOCK_RE = re.compile(
-    r"<(?:code|pre|samp|kbd)[^>]*>.*?</(?:code|pre|samp|kbd)>",
+    r"<(pre|code|samp|kbd)\b[^>]*>.*?</\1\s*>",
     re.DOTALL | re.IGNORECASE,
 )
 
@@ -161,10 +161,24 @@ def scan_file(html_file: Path) -> list[Finding]:
     return findings
 
 
+def _is_safe_site_file(path: Path, resolved_root: Path) -> bool:
+    """Return True iff *path* is a non-symlink file confined inside *resolved_root*."""
+    if path.is_symlink():
+        return False
+    try:
+        resolved = path.resolve(strict=True)
+    except OSError:
+        return False
+    return resolved.is_file() and resolved.is_relative_to(resolved_root)
+
+
 def scan(site_dir: Path) -> ScanResult:
-    """Scan all HTML files under *site_dir*."""
+    """Scan all HTML files confined inside *site_dir*."""
+    resolved_root = site_dir.resolve()
     result = ScanResult()
     for html_file in sorted(site_dir.rglob("*.html")):
+        if not _is_safe_site_file(html_file, resolved_root):
+            continue
         result.findings.extend(scan_file(html_file))
     return result
 

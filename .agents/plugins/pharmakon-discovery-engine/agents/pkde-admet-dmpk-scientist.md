@@ -1,6 +1,6 @@
 ---
 name: pkde-admet-dmpk-scientist
-description: Admet Dmpk Scientist -- ADMET/DMPK scientist for pharmacokinetic profiling, metabolite identification, and drug-drug interaction prediction
+description: ADMET/DMPK scientist for pharmacokinetic profiling, metabolite identification, and drug-drug interaction prediction
 mainAgent: false
 subagent: true
 model: inherit

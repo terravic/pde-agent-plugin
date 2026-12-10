@@ -54,7 +54,7 @@ An unresolved objection that exists in the underlying decision
 record or liability tracker MUST appear here. Dropping it in the
 gate-document generation step is a process failure.
 
-Use `generate_gate_dissent_section()` from `core/premortem.py` to
+Use `generate_gate_dissent_section()` from `tools/pkde/core/premortem.py` to
 produce this content from program state, or populate manually from
 the pre-mortem template and decision record conditions.]
 

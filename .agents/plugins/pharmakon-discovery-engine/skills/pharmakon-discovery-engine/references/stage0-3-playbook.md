@@ -17,7 +17,7 @@ Before dispatching any Stage 0-3 Work Orders, run `./bin/pkde doctor --json` and
 
 ### Stage 0 -- Rapid Target Triage
 - **Objective**: Rapid Go/No-Go screening across human genetics (`gnomAD`, `OpenTargets`), structure availability (`PDB`, `AlphaFold DB`), and clinical landscape (`ClinicalTrials.gov`, `ChEMBL`).
-- **Primary Command**: `pkde triage score <GENE> --indication <EFO_ID> --json` followed by `pkde triage analyze <GENE> --json` (or `pkde structure-screen run` / `pkde manufacturing assess-stage0`).
+- **Primary Command**: `pkde triage run <CONCEPT_PATHS...> --json` (or `pkde structure-screen run` / `pkde manufacturing assess-stage0`).
 - **Gate Criterion**: Composite Stage 0 Triage Score $\ge 0.60$ with no unmitigated Critical genetic safety liabilities (`pLI >= 0.90` in essential housekeeping tissues without therapeutic window).
 
 ### Stage 1 -- Target Validation & Tractability
@@ -31,7 +31,7 @@ Before dispatching any Stage 0-3 Work Orders, run `./bin/pkde doctor --json` and
 ### Stage 2 -- Hit Identification & Virtual Screening
 - **Specialists**:
   - `pkde-medicinal-chemist`: `compound`, `similar`, `pubchem`, `analog`, `custom`
-  - `pkde-computational-chemist`: `docking`, `screen`, `structure_screen`, `custom`
+  - `pkde-computational-chemist`: `docking`, `screen`, `structure-screen`, `custom`
   - `pkde-admet-dmpk-scientist`: `admet` (baseline tier-1 ADMET triage)
 
 ### Stage 3 -- Hit-to-Lead & Lead Optimization
@@ -48,12 +48,12 @@ Before dispatching any Stage 0-3 Work Orders, run `./bin/pkde doctor --json` and
 | # | Check Name | Defect Kind | Overridable? | Requirement |
 |---|---|---|---|---|
 | 1 | `deliverables_exist` | `COMPLETENESS` | No | All declared `layer_0_classes` and `layer_1` files exist and are non-empty. |
-| 2 | `report_headings` | `FORMAT` | Yes | Every Layer 1 Markdown report has `## Summary`, `## Verdict`, and `## Evidence` headings and cites `WO-NNN` or `r<rev>`. |
+| 2 | `report_headings` | `FORMAT` | Yes | Every Layer 1 Markdown report has a `## Key Findings` heading and cites its work-order revision (`WO-NNN-r<rev>`). |
 | 3 | `paths_resolve` | `COMPLETENESS` | Yes | Every `raw/...` and `findings/...` path mentioned in Layer 1 reports resolves on disk. |
 | 4 | `provenance_valid` | `DATA_INTEGRITY` | Yes | Every Layer 0 artifact has a valid `.meta.json` sidecar whose `output_sha256` matches the file on disk. |
 | 5 | `analysis_citations` | `DATA_INTEGRITY` | Yes | Every Layer 0 artifact has a `.analysis.json` sidecar and is cited in a Layer 1 report. |
 | 6 | `relay_coverage` | `COMPLETENESS` | Yes | Every `mandatory_relays` code in `.analysis.json` appears in a Layer 1 report (`**Relay: \`<code>\`**`). |
 | 7 | `version_policy` | `CONSISTENCY` | No | All `.meta.json` sidecars match the active `tools/ENV_VERSION` (`cli_version`). |
 | 8 | `findings_integrity` | `DATA_INTEGRITY` | No | Prior findings checksums in `.pkde/control/contexts/` have not been retroactively mutated. |
-| 9 | `source_tags_resolve` | `DATA_INTEGRITY` | No | Every `{source: raw/<path>#$.json.path}` inline tag resolves to the cited value in Layer 0 JSON. |
+| 9 | `source_tags_resolve` | `DATA_INTEGRITY` | No | Every `{source: raw/<path> $.json.path}` inline tag resolves to the cited value in Layer 0 JSON. |
 | 10 | `unrecognized_json` | `COMPLETENESS` | No | No `.json` files exist in `raw/` without a `.meta.json` sidecar (catches hand-crafted JSON). |

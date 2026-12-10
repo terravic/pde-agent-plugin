@@ -22,11 +22,12 @@ from .paths import is_safe_to_open
 
 CLI_VERSION = "0.3.0"
 
-DEFAULT_TOOLS_HOME = "tools"
+DEFAULT_TOOLS_HOME = str(Path(__file__).resolve().parent.parent.parent)
 
 
 def tools_home() -> Path:
-    return Path(os.environ.get("PKDE_TOOLS_HOME", DEFAULT_TOOLS_HOME))
+    configured = (os.environ.get("PKDE_TOOLS_HOME") or "").strip()
+    return Path(configured).expanduser() if configured else Path(DEFAULT_TOOLS_HOME)
 
 
 def _repo_requirements() -> Path | None:
@@ -48,9 +49,12 @@ def env_version() -> str:
     """
     marker = tools_home() / "ENV_VERSION"
     if marker.is_file() and is_safe_to_open(marker):
-        value = marker.read_text(encoding="utf-8").strip()
-        if value:
-            return value
+        try:
+            value = marker.read_text(encoding="utf-8").strip()
+            if value:
+                return value
+        except OSError:
+            pass
 
     req = _repo_requirements()
     if req is not None:
@@ -61,7 +65,13 @@ def env_version() -> str:
 
 def is_provisioned() -> bool:
     """True when running against a provisioned shared tools volume."""
-    return (tools_home() / "ENV_VERSION").is_file()
+    marker = tools_home() / "ENV_VERSION"
+    if not (marker.is_file() and is_safe_to_open(marker)):
+        return False
+    try:
+        return bool(marker.read_text(encoding="utf-8").strip())
+    except OSError:
+        return False
 
 
 def interpreter_tag() -> str:

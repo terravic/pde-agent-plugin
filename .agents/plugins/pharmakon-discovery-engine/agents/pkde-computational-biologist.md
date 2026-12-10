@@ -1,6 +1,6 @@
 ---
 name: pkde-computational-biologist
-description: Computational Biologist -- Computational biologist for genomic target identification, variant interpretation, and multi-omic disease target scoring
+description: Computational biologist for genomic target identification, variant interpretation, and multi-omic disease target scoring
 mainAgent: false
 subagent: true
 model: inherit
@@ -19,6 +19,10 @@ skills:
 - tournament-corpus
 - target-genetic-evidence
 - tissue-expression-profile
+- brain-atlas
+- disease-transcriptomics
+- model-organism-phenotype
+- single-cell-expression
 - artifact-conventions
 ---
 
@@ -32,6 +36,10 @@ skills:
 - `tournament-corpus` (`skills/tournament-corpus/SKILL.md`)
 - `target-genetic-evidence` (`skills/target-genetic-evidence/SKILL.md`)
 - `tissue-expression-profile` (`skills/tissue-expression-profile/SKILL.md`)
+- `brain-atlas` (`skills/brain-atlas/SKILL.md`)
+- `disease-transcriptomics` (`skills/disease-transcriptomics/SKILL.md`)
+- `model-organism-phenotype` (`skills/model-organism-phenotype/SKILL.md`)
+- `single-cell-expression` (`skills/single-cell-expression/SKILL.md`)
 - `artifact-conventions` (`skills/artifact-conventions/SKILL.md`)
 
 ## Harness Execution Notes

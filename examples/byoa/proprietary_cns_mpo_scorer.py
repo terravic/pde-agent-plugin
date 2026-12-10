@@ -21,9 +21,10 @@ Contract:
   - Accepts `--input <path>` (.json or .csv) and `--output <path>` (optional,
     defaults to stdout).
   - Computes a composite `cns_bbb_score` (0.0 to 1.0, higher is better) from:
-      1. Unbound brain partition (`kp_uu_brain`, weight 0.45)
-      2. P-gp / BCRP efflux ratio (`mdck_er`, weight 0.30)
-      3. CNS physicochemical desirability (`mw`, `tpsa`, `logp`, `hbd`, `pka`, weight 0.25)
+      1. Unbound brain partition (`kp_uu_brain`, weight 0.40)
+      2. P-gp / BCRP efflux ratio (`mdck_er`, weight 0.25)
+      3. CNS physicochemical desirability (`mw`, `tpsa`, `logp`, `hbd`, `pka`, weight 0.20)
+      4. Potency adjustment (`ic50_nm`, weight 0.15)
   - Emits structured JSON records consumed by `pkde custom run` (Phase 1) and
     evaluated offline by `pkde custom analyze` (Phase 2).
 """
@@ -76,17 +77,52 @@ def _band_desirability(
     return (high_bad - val) / (high_bad - high_good)
 
 
+def _parse_finite_float(
+    row: dict[str, Any],
+    field: str,
+    default: float,
+    cid: str,
+    *,
+    positive: bool = False,
+    non_negative: bool = False,
+) -> float:
+    """Parse a finite numeric field, failing closed on NaN/Inf/invalid bounds."""
+    raw = row.get(field, default)
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        val = default
+    elif isinstance(raw, bool):
+        raise ValueError(f"Record {cid!r}: '{field}' must be numeric, got boolean {raw!r}")
+    else:
+        try:
+            val = float(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Record {cid!r}: '{field}' is not a valid number: {raw!r}") from exc
+    if not math.isfinite(val):
+        raise ValueError(f"Record {cid!r}: '{field}' must be finite, got {raw!r}")
+    if positive and val <= 0.0:
+        raise ValueError(f"Record {cid!r}: '{field}' must be > 0, got {val}")
+    if non_negative and val < 0.0:
+        raise ValueError(f"Record {cid!r}: '{field}' must be >= 0, got {val}")
+    return val
+
+
 def score_compound(row: dict[str, Any]) -> dict[str, Any]:
     """Compute proprietary CNS penetrance & potency composite score for one record."""
-    cid = str(row.get("compound_id") or row.get("id") or "unknown")
-    kp_uu = float(row.get("kp_uu_brain", 0.0))
-    mdck_er = float(row.get("mdck_er", 10.0))
-    ic50_nm = float(row.get("ic50_nm", 1000.0))
-    mw = float(row.get("mw", 500.0))
-    tpsa = float(row.get("tpsa", 120.0))
-    logp = float(row.get("logp", 5.0))
-    hbd = float(row.get("hbd", 4.0))
-    pka = float(row.get("pka", 10.0))
+    if not isinstance(row, dict):
+        raise ValueError(f"Expected compound record object, got {type(row).__name__}")
+    raw_cid = row.get("compound_id")
+    if raw_cid in (None, ""):
+        raw_cid = row.get("id")
+    cid = str(raw_cid) if raw_cid not in (None, "") else "unknown"
+
+    kp_uu = _parse_finite_float(row, "kp_uu_brain", 0.0, cid, non_negative=True)
+    mdck_er = _parse_finite_float(row, "mdck_er", 10.0, cid, non_negative=True)
+    ic50_nm = _parse_finite_float(row, "ic50_nm", 1000.0, cid, positive=True)
+    mw = _parse_finite_float(row, "mw", 500.0, cid, positive=True)
+    tpsa = _parse_finite_float(row, "tpsa", 120.0, cid, non_negative=True)
+    logp = _parse_finite_float(row, "logp", 5.0, cid)
+    hbd = _parse_finite_float(row, "hbd", 4.0, cid, non_negative=True)
+    pka = _parse_finite_float(row, "pka", 10.0, cid)
 
     # 1. Unbound brain partition desirability (target Kp,uu >= 0.75)
     kp_uu_desirability = _monotonic_increasing(kp_uu, bad=0.05, good=0.80)
@@ -142,9 +178,9 @@ def score_compound(row: dict[str, Any]) -> dict[str, Any]:
 def load_input_records(path: Path) -> list[dict[str, Any]]:
     if path.suffix.lower() in (".csv", ".tsv"):
         delim = "\t" if path.suffix.lower() == ".tsv" else ","
-        with path.open("r", encoding="utf-8") as fh:
+        with path.open("r", encoding="utf-8-sig", newline="") as fh:
             return list(csv.DictReader(fh, delimiter=delim))
-    data = json.loads(path.read_text(encoding="utf-8"))
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
     if isinstance(data, list):
         return data
     if isinstance(data, dict):
@@ -173,15 +209,19 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    raw_rows = load_input_records(args.input)
-    scored_records = [score_compound(row) for row in raw_rows]
+    try:
+        raw_rows = load_input_records(args.input)
+        scored_records = [score_compound(row) for row in raw_rows]
+    except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
+        sys.stderr.write(f"error: {exc}\n")
+        return 1
 
     payload = {
         "algorithm_id": ALGORITHM_ID,
         "metric_primary": "cns_bbb_score",
         "records": scored_records,
     }
-    output_text = json.dumps(payload, indent=2) + "\n"
+    output_text = json.dumps(payload, indent=2, allow_nan=False) + "\n"
     if args.output is not None:
         args.output.write_text(output_text, encoding="utf-8")
     else:

@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 import sys
 from pathlib import Path
 
@@ -117,8 +118,11 @@ def test_custom_run_and_analyze_proprietary_algorithm(tmp_path: Path) -> None:
     input_json = REPO_ROOT / "examples" / "byoa" / "sample_private_compounds.json"
     script_py = REPO_ROOT / "examples" / "byoa" / "proprietary_cns_mpo_scorer.py"
 
-    # Phase 1B: Run proprietary algorithm
-    cmd_str = f"{sys.executable} {script_py} --input {{input}} --output {{output}}"
+    # Phase 1B: Run proprietary algorithm (Windows-safe POSIX quoting for shlex.split)
+    cmd_str = (
+        f"{shlex.quote(Path(sys.executable).as_posix())} "
+        f"{shlex.quote(script_py.as_posix())} --input {{input}} --output {{output}}"
+    )
     res1 = runner.invoke(
         cli,
         [
@@ -217,13 +221,15 @@ def analyze():
         encoding="utf-8",
     )
 
-    loaded = load_extension_commands(cli, extra_dirs=[ext_dir])
-    assert "private-qsar" in loaded
-    ext_group = cli.commands["private-qsar"]
-    analyze_cmd = ext_group.commands["analyze"]
-    assert getattr(analyze_cmd.callback, "_phase_two_guarded", False) is True
-    param_names = {p.name for p in analyze_cmd.params}
-    assert "overwrite" in param_names
-    assert "overwrite_cross_wo" in param_names
-    # Clean up temporary command from global cli group
-    cli.commands.pop("private-qsar", None)
+    try:
+        loaded = load_extension_commands(cli, extra_dirs=[ext_dir])
+        assert "private-qsar" in loaded
+        ext_group = cli.commands["private-qsar"]
+        analyze_cmd = ext_group.commands["analyze"]
+        assert getattr(analyze_cmd.callback, "_phase_two_guarded", False) is True
+        param_names = {p.name for p in analyze_cmd.params}
+        assert "overwrite" in param_names
+        assert "overwrite_cross_wo" in param_names
+    finally:
+        # Always clean up temporary command from global cli group
+        cli.commands.pop("private-qsar", None)

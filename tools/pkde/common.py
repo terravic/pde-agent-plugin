@@ -43,7 +43,7 @@ _TOOL_ROLE_MAP: dict[str, str] = {
     "pubchem": "medicinal-chemist",
     "docking": "computational-chemist",
     "screen": "computational-chemist",
-    "structure_screen": "computational-chemist",
+    "structure-screen": "computational-chemist",
     "admet": "admet-dmpk-scientist",
     "pk": "admet-dmpk-scientist",
     "assay": "experimental-biologist",
@@ -259,18 +259,9 @@ def enforce_phase_two(group: click.Group) -> None:
             _is_p2=is_p2,
             **kwargs: Any,
         ):
-            if _is_p2:
-                # Injected by this wrapper, so consumed by it: the wrapped
-                # callback never declared the parameter.
-                provenance.allow_overwrite(bool(kwargs.pop("overwrite", False)))
-                provenance.allow_overwrite_cross_wo(
-                    bool(kwargs.pop("overwrite_cross_wo", False))
-                )
-                http.forbid_network(
-                    f"`{_group} {_name}` is phase 2: it reads what phase 1 wrote "
-                    "and never queries an endpoint"
-                )
-
+            prev_forbid = http.network_forbidden()
+            prev_ow = provenance._overwrite_allowed
+            prev_ow_wo = provenance._overwrite_cross_wo_allowed
             project_root: Path | None = None
             wo_id: str | None = None
             run_id: str | None = None
@@ -281,116 +272,133 @@ def enforce_phase_two(group: click.Group) -> None:
             )
             t0 = time.monotonic()
             try:
-                ctx = click.get_current_context(silent=True)
-                state = ctx.find_object(AppState) if ctx is not None else None
-                if state is not None:
-                    cand_root = state.project().root
-                    if (cand_root / ".pkde").is_dir():
-                        project_root = cand_root
-                        wo_id, run_id, agent_slug = _resolve_active_work_order_attribution(
-                            project_root, actor
-                        )
-                        provenance.set_invocation_attribution(
-                            work_order_id=wo_id,
-                            writer=agent_slug,
-                        )
-                        arg_preview: list[str] = []
-                        for k, v in kwargs.items():
-                            if (
-                                k in ("as_json", "quiet", "out", "from_dir", "state")
-                                or v is None
-                                or isinstance(v, (bool, AppState))
-                            ):
-                                continue
-                            arg_preview.append(str(v)[:60])
-                        ev_detail: dict[str, Any] = {
-                            "tool": _group,
-                            "subcommand": _name,
-                            "phase": phase,
-                            "args": arg_preview[:3],
-                        }
-                        if wo_id:
-                            ev_detail["work_order_id"] = wo_id
-                        if run_id:
-                            ev_detail["run_id"] = run_id
-                        if agent_slug:
-                            ev_detail["agent_slug"] = agent_slug
-                        controlstore.append_event(
-                            project_root,
-                            {
-                                "type": "tool.started",
-                                "subject_id": f"{_group}.{_name}",
-                                "from_state": "idle",
-                                "to_state": "running",
-                                "actor": actor,
-                                "detail": ev_detail,
-                            },
-                        )
-            except Exception:
-                project_root = None
+                if _is_p2:
+                    # Injected by this wrapper, so consumed by it: the wrapped
+                    # callback never declared the parameter.
+                    provenance.allow_overwrite(bool(kwargs.pop("overwrite", False)))
+                    provenance.allow_overwrite_cross_wo(
+                        bool(kwargs.pop("overwrite_cross_wo", False))
+                    )
+                    http.forbid_network(
+                        f"`{_group} {_name}` is phase 2: it reads what phase 1 wrote "
+                        "and never queries an endpoint"
+                    )
 
-            try:
-                res = _original(*args, **kwargs)
-                if project_root is not None:
-                    try:
-                        done_detail: dict[str, Any] = {
-                            "tool": _group,
-                            "subcommand": _name,
-                            "phase": phase,
-                            "duration_ms": int((time.monotonic() - t0) * 1000),
-                        }
-                        if wo_id:
-                            done_detail["work_order_id"] = wo_id
-                        if run_id:
-                            done_detail["run_id"] = run_id
-                        if agent_slug:
-                            done_detail["agent_slug"] = agent_slug
-                        controlstore.append_event(
-                            project_root,
-                            {
-                                "type": "tool.completed",
-                                "subject_id": f"{_group}.{_name}",
-                                "from_state": "running",
-                                "to_state": "succeeded",
-                                "actor": actor,
-                                "detail": done_detail,
-                            },
-                        )
-                    except Exception:
-                        pass
-                return res
-            except Exception as exc:
-                if project_root is not None:
-                    try:
-                        fail_detail: dict[str, Any] = {
-                            "tool": _group,
-                            "subcommand": _name,
-                            "phase": phase,
-                            "exit_code": int(getattr(exc, "exit_code", 1)),
-                            "duration_ms": int((time.monotonic() - t0) * 1000),
-                        }
-                        if wo_id:
-                            fail_detail["work_order_id"] = wo_id
-                        if run_id:
-                            fail_detail["run_id"] = run_id
-                        if agent_slug:
-                            fail_detail["agent_slug"] = agent_slug
-                        controlstore.append_event(
-                            project_root,
-                            {
-                                "type": "tool.failed",
-                                "subject_id": f"{_group}.{_name}",
-                                "from_state": "running",
-                                "to_state": "failed",
-                                "actor": actor,
-                                "detail": fail_detail,
-                            },
-                        )
-                    except Exception:
-                        pass
-                raise
+                try:
+                    ctx = click.get_current_context(silent=True)
+                    state = ctx.find_object(AppState) if ctx is not None else None
+                    if state is not None:
+                        cand_root = state.project().root
+                        if (cand_root / ".pkde").is_dir():
+                            project_root = cand_root
+                            wo_id, run_id, agent_slug = _resolve_active_work_order_attribution(
+                                project_root, actor
+                            )
+                            provenance.set_invocation_attribution(
+                                work_order_id=wo_id,
+                                writer=agent_slug,
+                            )
+                            arg_preview: list[str] = []
+                            for k, v in kwargs.items():
+                                if (
+                                    k in ("as_json", "quiet", "out", "from_dir", "state")
+                                    or v is None
+                                    or isinstance(v, (bool, AppState))
+                                ):
+                                    continue
+                                arg_preview.append(str(v)[:60])
+                            ev_detail: dict[str, Any] = {
+                                "tool": _group,
+                                "subcommand": _name,
+                                "phase": phase,
+                                "args": arg_preview[:3],
+                            }
+                            if wo_id:
+                                ev_detail["work_order_id"] = wo_id
+                            if run_id:
+                                ev_detail["run_id"] = run_id
+                            if agent_slug:
+                                ev_detail["agent_slug"] = agent_slug
+                            controlstore.append_event(
+                                project_root,
+                                {
+                                    "type": "tool.started",
+                                    "subject_id": f"{_group}.{_name}",
+                                    "from_state": "idle",
+                                    "to_state": "running",
+                                    "actor": actor,
+                                    "detail": ev_detail,
+                                },
+                            )
+                except Exception:
+                    project_root = None
+
+                try:
+                    res = _original(*args, **kwargs)
+                    if project_root is not None:
+                        try:
+                            done_detail: dict[str, Any] = {
+                                "tool": _group,
+                                "subcommand": _name,
+                                "phase": phase,
+                                "duration_ms": int((time.monotonic() - t0) * 1000),
+                            }
+                            if wo_id:
+                                done_detail["work_order_id"] = wo_id
+                            if run_id:
+                                done_detail["run_id"] = run_id
+                            if agent_slug:
+                                done_detail["agent_slug"] = agent_slug
+                            controlstore.append_event(
+                                project_root,
+                                {
+                                    "type": "tool.completed",
+                                    "subject_id": f"{_group}.{_name}",
+                                    "from_state": "running",
+                                    "to_state": "succeeded",
+                                    "actor": actor,
+                                    "detail": done_detail,
+                                },
+                            )
+                        except Exception:
+                            pass
+                    return res
+                except Exception as exc:
+                    if project_root is not None:
+                        try:
+                            fail_detail: dict[str, Any] = {
+                                "tool": _group,
+                                "subcommand": _name,
+                                "phase": phase,
+                                "exit_code": int(getattr(exc, "exit_code", 1)),
+                                "duration_ms": int((time.monotonic() - t0) * 1000),
+                            }
+                            if wo_id:
+                                fail_detail["work_order_id"] = wo_id
+                            if run_id:
+                                fail_detail["run_id"] = run_id
+                            if agent_slug:
+                                fail_detail["agent_slug"] = agent_slug
+                            controlstore.append_event(
+                                project_root,
+                                {
+                                    "type": "tool.failed",
+                                    "subject_id": f"{_group}.{_name}",
+                                    "from_state": "running",
+                                    "to_state": "failed",
+                                    "actor": actor,
+                                    "detail": fail_detail,
+                                },
+                            )
+                        except Exception:
+                            pass
+                    raise
             finally:
                 provenance.set_invocation_attribution(None, None)
+                if _is_p2:
+                    http.forbid_network(prev_forbid)
+                    provenance.allow_overwrite(prev_ow)
+                    provenance.allow_overwrite_cross_wo(prev_ow_wo)
 
         guarded._phase_two_guarded = True  # type: ignore[attr-defined]
         command.callback = guarded

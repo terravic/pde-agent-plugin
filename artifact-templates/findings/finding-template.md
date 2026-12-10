@@ -1,7 +1,7 @@
 # [Finding Title]
 
 **Role**: [role-name] | **Date**: [date]
-**Task ref**: [work-order ID and revision, or orchestrator dispatch reference]
+**Task ref**: WO-NNN-rM [work-order ID and revision, or orchestrator dispatch reference]
 
 ## Summary
 
@@ -11,12 +11,17 @@ the confidence level, and the single most important implication.
 ## Key Findings
 
 Narrative with inline references to raw data. Every quantitative claim
-links to its source artifact:
+carries a space-separated `{source: <path> <locator>}` tag, and every
+mandatory relay code from `.analysis.json` appears verbatim:
 
-> Example: "GENE_X shows pLI 0.95, indicating strong loss-of-function
-> intolerance ([raw/genomics/GENE_X.gnomad-constraint.json]), but LOEUF
-> 0.48 exceeds the current threshold
-> ([raw/genomics/GENE_X.gnomad-constraint.analysis.json])."
+> Example: "GENE_X shows pLI 0.95
+> {source: raw/genomics/GENE_X.gnomad-constraint.json $.pLI}, indicating
+> strong loss-of-function intolerance
+> ([raw/genomics/GENE_X.gnomad-constraint.json]), but LOEUF 0.48
+> {source: raw/genomics/GENE_X.gnomad-constraint.analysis.json $.metrics.loeuf}
+> exceeds the current threshold
+> ([raw/genomics/GENE_X.gnomad-constraint.analysis.json]).
+> **Relay: `genetics.lof_intolerant_essential`**"
 
 Use vertical links for Layer 0 data: `[raw/<category>/<file>]`.
 Use lateral links for peer findings: `[findings/<discipline>/<file>]`.

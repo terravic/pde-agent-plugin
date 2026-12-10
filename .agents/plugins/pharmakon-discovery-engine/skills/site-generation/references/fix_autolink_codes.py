@@ -26,6 +26,7 @@ are skipped.  Safe to re-run after every build.
 
 from __future__ import annotations
 
+import html
 import re
 import sys
 from pathlib import Path
@@ -51,17 +52,49 @@ CODE_PATTERNS: dict[str, re.Pattern[str]] = {
     "OQ": re.compile(r"\b(OQ-\d{3})\b"),
 }
 
-# Combined pattern matching any configured code (built automatically).
-_ALL_CODES_RE: re.Pattern[str] | None = None
+# Revision suffix pattern used by `pkde site build` (e.g. workorder_WO-001_r2).
+_REV_SUFFIX_RE = re.compile(r"_r(\d+)$", re.IGNORECASE)
 
 
-def _all_codes_pattern() -> re.Pattern[str]:
-    """Lazily build a combined regex from CODE_PATTERNS."""
-    global _ALL_CODES_RE
-    if _ALL_CODES_RE is None:
-        alternatives = "|".join(p.pattern.strip(r"\b") for p in CODE_PATTERNS.values())
-        _ALL_CODES_RE = re.compile(rf"\b({alternatives})\b")
-    return _ALL_CODES_RE
+def _strip_boundaries(pattern: str) -> str:
+    """Remove outer word-boundary anchors without corrupting adjacent characters."""
+    return pattern.removeprefix(r"\b").removesuffix(r"\b")
+
+
+def _all_codes_pattern(*, stem_mode: bool = False) -> re.Pattern[str] | None:
+    """Build a combined regex from CODE_PATTERNS, or None if empty.
+
+    In *stem_mode* (filename discovery), boundaries allow underscores (e.g.
+    ``workorder_WO-001_r2``) and match case-insensitively.
+    """
+    if not CODE_PATTERNS:
+        return None
+    alternatives = "|".join(
+        f"(?:{_strip_boundaries(p.pattern)})" for p in CODE_PATTERNS.values()
+    )
+    if stem_mode:
+        return re.compile(
+            rf"(?<![A-Za-z0-9])({alternatives})(?![A-Za-z0-9])",
+            re.IGNORECASE,
+        )
+    return re.compile(rf"\b({alternatives})\b")
+
+
+def _is_safe_site_file(path: Path, resolved_root: Path) -> bool:
+    """Return True iff *path* is a non-symlink file confined inside *resolved_root*."""
+    if path.is_symlink():
+        return False
+    try:
+        resolved = path.resolve(strict=True)
+    except OSError:
+        return False
+    return resolved.is_file() and resolved.is_relative_to(resolved_root)
+
+
+def _revision_key(stem: str) -> int:
+    """Extract numeric revision from ``_rN`` suffix (0 when unversioned)."""
+    m = _REV_SUFFIX_RE.search(stem)
+    return int(m.group(1)) if m else 0
 
 
 # ---------------------------------------------------------------------------
@@ -86,45 +119,58 @@ def discover_code_urls(site_dir: Path) -> dict[str, str]:
     Override or extend this function if your build uses a different naming
     convention.
     """
-    code_urls: dict[str, str] = {}
-    all_re = _all_codes_pattern()
+    all_re = _all_codes_pattern(stem_mode=True)
+    if all_re is None:
+        return {}
+
+    resolved_root = site_dir.resolve()
+    best: dict[str, tuple[int, str]] = {}
 
     for html_file in sorted(site_dir.rglob("*.html")):
+        if not _is_safe_site_file(html_file, resolved_root):
+            continue
         stem = html_file.stem  # e.g. "workorder_WO-001_r2"
         match = all_re.search(stem)
-        if match:
-            code = match.group(1).upper()
-            # Build a root-relative URL from the site directory.
-            rel_path = html_file.relative_to(site_dir)
-            url = "/" + str(rel_path).replace("\\", "/")
-            # First match wins -- earlier revisions sort first, but the
-            # latest revision (highest _rN suffix) sorts last so we
-            # keep overwriting to pick up the latest.
-            code_urls[code] = url
+        if not match:
+            continue
+        code = match.group(1).upper()
+        rel_path = html_file.relative_to(site_dir)
+        url = "/" + rel_path.as_posix()
+        rev = _revision_key(stem)
+        prev = best.get(code)
+        if prev is None or (rev, url) >= prev:
+            best[code] = (rev, url)
 
-    return code_urls
+    return {code: url for code, (_, url) in best.items()}
 
 
 # ---------------------------------------------------------------------------
 # HTML replacement logic
 # ---------------------------------------------------------------------------
 
-# Regex that matches content inside tags where we must NOT replace:
+# Regex that matches content inside tags/comments where we must NOT replace:
+#   - <!-- ... -->       (HTML comments)
+#   - <script>...</script>, <style>...</style>, <title>...</title>, <textarea>...</textarea>
 #   - <a ...>...</a>     (already linked)
 #   - <code>...</code>   (code blocks)
 #   - <pre>...</pre>     (preformatted blocks)
 #   - HTML tag attributes (anything between < and >)
 _PROTECTED_RE = re.compile(
-    r"<a\b[^>]*>.*?</a>"  # anchor tags (non-greedy)
-    r"|<code\b[^>]*>.*?</code>"  # code elements
-    r"|<pre\b[^>]*>.*?</pre>"  # pre elements
-    r"|<[^>]+>",  # any HTML tag (protects attributes)
+    r"<!--.*?-->"
+    r"|<script\b[^>]*>.*?</script\s*>"
+    r"|<style\b[^>]*>.*?</style\s*>"
+    r"|<title\b[^>]*>.*?</title\s*>"
+    r"|<textarea\b[^>]*>.*?</textarea\s*>"
+    r"|<a\b[^>]*>.*?</a\s*>"
+    r"|<code\b[^>]*>.*?</code\s*>"
+    r"|<pre\b[^>]*>.*?</pre\s*>"
+    r"|<[^>]+>",
     re.DOTALL | re.IGNORECASE,
 )
 
 
 def _replace_codes_in_html(
-    html: str,
+    html_text: str,
     code_urls: dict[str, str],
     self_codes: set[str],
 ) -> str:
@@ -132,7 +178,7 @@ def _replace_codes_in_html(
 
     Parameters
     ----------
-    html:
+    html_text:
         The full HTML content of a page.
     code_urls:
         Mapping of code -> URL for all linkable codes.
@@ -142,6 +188,8 @@ def _replace_codes_in_html(
     Returns the modified HTML, or the original string if nothing changed.
     """
     all_re = _all_codes_pattern()
+    if all_re is None:
+        return html_text
 
     def _replace_in_text(text: str) -> str:
         """Replace codes in a plain-text segment (outside protected regions)."""
@@ -153,7 +201,8 @@ def _replace_codes_in_html(
             url = code_urls.get(code)
             if url is None:
                 return m.group(0)  # no target page known
-            return f'<a href="{url}">{m.group(0)}</a>'
+            safe_url = html.escape(url, quote=True)
+            return f'<a href="{safe_url}">{m.group(0)}</a>'
 
         return all_re.sub(_sub, text)
 
@@ -161,17 +210,17 @@ def _replace_codes_in_html(
     result_parts: list[str] = []
     last_end = 0
 
-    for m in _PROTECTED_RE.finditer(html):
+    for m in _PROTECTED_RE.finditer(html_text):
         # Text before this protected region -- eligible for replacement.
         if m.start() > last_end:
-            result_parts.append(_replace_in_text(html[last_end : m.start()]))
+            result_parts.append(_replace_in_text(html_text[last_end : m.start()]))
         # The protected region itself -- keep verbatim.
         result_parts.append(m.group(0))
         last_end = m.end()
 
     # Trailing text after the last protected region.
-    if last_end < len(html):
-        result_parts.append(_replace_in_text(html[last_end:]))
+    if last_end < len(html_text):
+        result_parts.append(_replace_in_text(html_text[last_end:]))
 
     return "".join(result_parts)
 
@@ -181,12 +230,12 @@ def _detect_self_codes(html_file: Path, code_urls: dict[str, str]) -> set[str]:
 
     A code is a self-reference if this file is the target page for that code.
     """
-    self_codes: set[str] = set()
-    all_re = _all_codes_pattern()
+    all_re = _all_codes_pattern(stem_mode=True)
+    if all_re is None:
+        return set()
 
-    # Check if this filename contains a code.
-    stem = html_file.stem
-    match = all_re.search(stem)
+    self_codes: set[str] = set()
+    match = all_re.search(html_file.stem)
     if match:
         self_codes.add(match.group(1).upper())
 
@@ -208,16 +257,22 @@ def fix_autolink_codes(site_dir: Path) -> str:
     and does not modify HTML attributes.  Idempotent -- re-running produces
     no additional changes.
     """
+    all_re = _all_codes_pattern()
+    if all_re is None:
+        return "skipped -- no code patterns configured"
+
     # Step 1: discover code -> URL mapping from filenames.
     code_urls = discover_code_urls(site_dir)
     if not code_urls:
         return "skipped -- no linkable code pages found in site"
 
-    # Step 2: process each HTML file.
+    # Step 2: process each HTML file confined within site_dir.
+    resolved_root = site_dir.resolve()
     changed = 0
-    all_re = _all_codes_pattern()
 
     for html_file in sorted(site_dir.rglob("*.html")):
+        if not _is_safe_site_file(html_file, resolved_root):
+            continue
         text = html_file.read_text(encoding="utf-8")
 
         # --- detection guard ---

@@ -26,4 +26,8 @@ skills:
   - uri: "skills/tournament-corpus"
   - uri: "skills/target-genetic-evidence"
   - uri: "skills/tissue-expression-profile"
+  - uri: "skills/brain-atlas"
+  - uri: "skills/disease-transcriptomics"
+  - uri: "skills/model-organism-phenotype"
+  - uri: "skills/single-cell-expression"
   - uri: "skills/artifact-conventions"

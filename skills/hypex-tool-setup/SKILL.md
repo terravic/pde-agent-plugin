@@ -6,7 +6,7 @@ description: "Activate and verify the PkDE-provisioned Hypex tools before runnin
 # Hypex Tool Setup in PkDE
 
 The PkDE bootstrapper provisions `hypex`, `elo`, and `prox` from the source
-vendored in `applications/PkDE/tools/vendor/hypex`. Literature access is part
+vendored in `tools/vendor/hypex`. Literature access is part
 of the `pkde` CLI; there is no separate `lit` executable in PkDE.
 
 ## Activate
@@ -44,5 +44,5 @@ a worker container or install packages into the shared venv.
 | `prox` | Vendored Python source | Similarity, clustering, and near-duplicate detection |
 
 The bootstrapper is the only owner of provisioning. Repair a missing tool by
-re-running `applications/PkDE/tools/install.sh`; `--binaries-only` is suitable
+re-running `tools/install.sh`; `--binaries-only` is suitable
 when the full Python environment, including prox dependencies, already exists.

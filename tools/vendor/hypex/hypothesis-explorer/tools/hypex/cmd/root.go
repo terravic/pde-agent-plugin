@@ -44,11 +44,16 @@ func defaultSchemaDir() string {
 		return configured
 	}
 	if executable, err := os.Executable(); err == nil {
-		installed := filepath.Clean(filepath.Join(
-			filepath.Dir(executable), "..", "share", "hypex", "schemas",
-		))
-		if info, statErr := os.Stat(installed); statErr == nil && info.IsDir() {
-			return installed
+		exeDir := filepath.Dir(executable)
+		candidates := []string{
+			filepath.Clean(filepath.Join(exeDir, "..", "share", "hypex", "schemas")),
+			filepath.Clean(filepath.Join(exeDir, "..", "..", "..", "vendor", "hypex", "hypothesis-explorer", "schemas")),
+			filepath.Clean(filepath.Join(exeDir, "..", "vendor", "hypex", "hypothesis-explorer", "schemas")),
+		}
+		for _, candidate := range candidates {
+			if info, statErr := os.Stat(filepath.Join(candidate, "hypothesis.schema.json")); statErr == nil && !info.IsDir() {
+				return candidate
+			}
 		}
 	}
 	return "hypothesis-explorer/schemas"

@@ -35,6 +35,30 @@ from pathlib import Path
 #   5. Scan / report
 
 
+_EXTERNAL_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
+
+
+def _iter_safe_html_files(site_dir: Path) -> list[Path]:
+    """Return sorted non-symlink HTML files confined inside *site_dir*."""
+    resolved_root = site_dir.resolve()
+    safe: list[Path] = []
+    for html_file in sorted(site_dir.rglob("*.html")):
+        if html_file.is_symlink():
+            continue
+        try:
+            resolved = html_file.resolve(strict=True)
+        except OSError:
+            continue
+        if resolved.is_file() and resolved.is_relative_to(resolved_root):
+            safe.append(html_file)
+    return safe
+
+
+def _is_external_href(href: str) -> bool:
+    """Return True for protocol-relative (//host/...) or scheme-prefixed URLs."""
+    return href.startswith("//") or bool(_EXTERNAL_SCHEME_RE.match(href))
+
+
 def fix_tables(site_dir: Path) -> str:
     """Structural HTML -- convert pipe-delimited markdown tables to <table>.
 
@@ -47,10 +71,7 @@ def fix_tables(site_dir: Path) -> str:
     where the raw-text table was expected.
     """
     changed = 0
-    for html_file in site_dir.rglob("*.html"):
-        # Skip symlinks to prevent symlink exploitation (issue #247).
-        if html_file.is_symlink():
-            continue
+    for html_file in _iter_safe_html_files(site_dir):
         text = html_file.read_text(encoding="utf-8")
 
         # --- detection guard ---
@@ -82,12 +103,9 @@ def fix_duplicate_h1(site_dir: Path) -> str:
     Detection guard: skip files with zero or one <h1>.
     """
     changed = 0
-    for html_file in site_dir.rglob("*.html"):
-        # Skip symlinks to prevent symlink exploitation (issue #247).
-        if html_file.is_symlink():
-            continue
+    for html_file in _iter_safe_html_files(site_dir):
         text = html_file.read_text(encoding="utf-8")
-        h1s = re.findall(r"<h1[^>]*>(.*?)</h1>", text, re.DOTALL)
+        h1s = re.findall(r"<h1\b[^>]*>(.*?)</h1>", text, re.DOTALL | re.IGNORECASE)
 
         # --- detection guard ---
         if len(h1s) <= 1:
@@ -119,31 +137,30 @@ def fix_md_links(site_dir: Path) -> str:
     Detection guard: skip if no href contains ``.md``.
     """
     changed = 0
-    md_href = re.compile(r'href="([^"]*\.md)((?:[#?][^"]*)?)"')
+    md_href = re.compile(
+        r"""(\bhref\s*=\s*)(["'])([^"']*?\.md)((?:[#?][^"']*)?)\2""",
+        re.IGNORECASE,
+    )
 
-    for html_file in site_dir.rglob("*.html"):
-        # Skip symlinks to prevent symlink exploitation (issue #247).
-        if html_file.is_symlink():
-            continue
+    for html_file in _iter_safe_html_files(site_dir):
         text = html_file.read_text(encoding="utf-8")
 
         # --- detection guard ---
         matches = md_href.findall(text)
         internal = [
             base
-            for base, _suffix in matches
-            if not base.startswith(("http://", "https://"))
+            for _prefix, _quote, base, _suffix in matches
+            if not _is_external_href(base)
         ]
         if not internal:
             continue
 
         # --- apply fix ---
         def rewrite(m: re.Match) -> str:
-            base = m.group(1)
-            suffix = m.group(2)  # fragment or query string
-            if base.startswith(("http://", "https://")):
+            prefix, quote, base, suffix = m.group(1), m.group(2), m.group(3), m.group(4)
+            if _is_external_href(base):
                 return m.group(0)
-            return f'href="{base.removesuffix(".md")}.html{suffix}"'
+            return f"{prefix}{quote}{base[:-3]}.html{suffix}{quote}"
 
         new_text = md_href.sub(rewrite, text)
         if new_text != text:
@@ -181,6 +198,10 @@ FIXES: list[tuple[str, Callable[[Path], str]]] = [
 
 def run(site_dir: Path) -> None:
     """Execute all registered fixes in order, print summary."""
+    if not site_dir.is_dir():
+        print(f"error: {site_dir} is not a directory")
+        sys.exit(2)
+
     print(f"postbuild: processing {site_dir}")
     results: list[tuple[str, str]] = []
 
@@ -195,10 +216,14 @@ def run(site_dir: Path) -> None:
     # --- summary ---
     applied = sum(1 for _, s in results if s.startswith("applied"))
     skipped = sum(1 for _, s in results if s.startswith("skipped"))
+    stubs = sum(1 for _, s in results if s.startswith("stub"))
     errors = sum(1 for _, s in results if s.startswith("error"))
-    print(f"postbuild: done -- {applied} applied, {skipped} skipped, {errors} errors")
+    print(
+        f"postbuild: done -- {applied} applied, {skipped} skipped, "
+        f"{stubs} stub, {errors} errors"
+    )
 
-    if errors:
+    if errors or stubs:
         sys.exit(1)
 
 
@@ -206,4 +231,8 @@ if __name__ == "__main__":
     if len(sys.argv) != 2:
         print("Usage: python3 postbuild.py <site-dir>")
         sys.exit(2)
-    run(Path(sys.argv[1]))
+    site_path = Path(sys.argv[1])
+    if not site_path.is_dir():
+        print(f"error: {site_path} is not a directory")
+        sys.exit(2)
+    run(site_path)

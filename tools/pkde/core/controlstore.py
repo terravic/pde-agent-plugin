@@ -13,8 +13,15 @@ document (issue-22-design.md Section 3.1) for the rationale.
 
 from __future__ import annotations
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None  # type: ignore[assignment]
 import json
+import os
 import re
+import tempfile
+import threading
 from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
@@ -25,6 +32,34 @@ from .errors import ArtifactError, Refusal, SchemaError
 from .evidence import validate_assessment, validate_decision
 from .paths import is_safe_to_open
 from .statemachine import RUN_STATES, WORK_ORDER_STATES
+
+_EVENT_LOCK = threading.Lock()
+_NEXT_ID_LOCK = threading.Lock()
+
+
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Atomically write *text* to *path* after rejecting symlinks."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not is_safe_to_open(path):
+        raise Refusal(
+            f"refusing to write through symlink: {path}",
+            detail="symlink exploitation guard",
+        )
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 # ---------------------------------------------------------------------------
 # Directory layout
@@ -260,7 +295,7 @@ def _validate_work_order(data: dict[str, Any]) -> list[str]:
 
     if "revision" in data:
         rev = data["revision"]
-        if not isinstance(rev, int) or rev < 1:
+        if not _is_strict_int(rev) or rev < 1:
             errors.append(f"revision must be a positive integer, got {rev!r}")
 
     if "state" in data and data["state"] not in WORK_ORDER_STATES:
@@ -309,7 +344,7 @@ def _validate_run(data: dict[str, Any]) -> list[str]:
 
     if "attempt" in data:
         att = data["attempt"]
-        if not isinstance(att, int) or att < 1:
+        if not _is_strict_int(att) or att < 1:
             errors.append(f"attempt must be a positive integer, got {att!r}")
 
     if "state" in data and data["state"] not in RUN_STATES:
@@ -382,12 +417,12 @@ def _validate_lease(data: dict[str, Any]) -> list[str]:
 
     if "extensions" in data:
         ext = data["extensions"]
-        if not isinstance(ext, int) or ext < 0:
+        if not _is_strict_int(ext) or ext < 0:
             errors.append(f"extensions must be a non-negative integer, got {ext!r}")
 
     if "ttl_minutes" in data:
         ttl = data["ttl_minutes"]
-        if not isinstance(ttl, int) or ttl < 1:
+        if not _is_strict_int(ttl) or ttl < 1:
             errors.append(f"ttl_minutes must be a positive integer, got {ttl!r}")
 
     return errors
@@ -452,6 +487,11 @@ def read_record(
     """
     root = Path(project_root)
     path = _record_path(root, record_type, identifier)
+    if not is_safe_to_open(path):
+        raise Refusal(
+            f"refusing to read {record_type} record through symlink: {path}",
+            detail="symlink exploitation guard",
+        )
     if not path.is_file():
         raise ArtifactError(
             f"{record_type} record not found: {identifier}",
@@ -459,12 +499,18 @@ def read_record(
             remedy=f"create the {record_type} first",
         )
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        parsed = json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
         raise ArtifactError(
             f"{record_type} record is not valid JSON: {identifier}",
             detail=str(exc),
         ) from exc
+    if not isinstance(parsed, dict):
+        raise ArtifactError(
+            f"{record_type} record must be a JSON object: {identifier}",
+            detail=f"got {type(parsed).__name__}",
+        )
+    return parsed
 
 
 def _default_concept_loader(project_root: Path):
@@ -590,13 +636,7 @@ def write_record(
         )
 
     path = _record_path(root, record_type, identifier)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if not is_safe_to_open(path):
-        raise Refusal(
-            f"refusing to write through symlink: {path}",
-            detail="symlink exploitation guard",
-        )
-    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    _atomic_write_text(path, json.dumps(data, indent=2) + "\n")
     return path
 
 
@@ -658,6 +698,11 @@ def append_event(project_root: str | Path, event: dict[str, Any]) -> None:
     root = Path(project_root)
     events_path = root / CONTROL_DIR / _EVENT_LOG
     events_path.parent.mkdir(parents=True, exist_ok=True)
+    if not is_safe_to_open(events_path):
+        raise Refusal(
+            f"refusing to append event through symlink: {events_path}",
+            detail="symlink exploitation guard",
+        )
 
     # Ensure a timestamp is present.
     if "timestamp" not in event:
@@ -666,8 +711,16 @@ def append_event(project_root: str | Path, event: dict[str, Any]) -> None:
         )
 
     line = json.dumps(event, separators=(",", ":")) + "\n"
-    with open(events_path, "a", encoding="utf-8") as f:
-        f.write(line)
+    with _EVENT_LOCK:
+        with open(events_path, "a", encoding="utf-8") as f:
+            if fcntl is not None:
+                fcntl.flock(f, fcntl.LOCK_EX)
+            try:
+                f.write(line)
+                f.flush()
+            finally:
+                if fcntl is not None:
+                    fcntl.flock(f, fcntl.LOCK_UN)
 
 
 # ---------------------------------------------------------------------------
@@ -689,15 +742,26 @@ def read_publish_state(project_root: str | Path) -> dict[str, Any] | None:
     """
     root = Path(project_root)
     path = root / CONTROL_DIR / _PUBLISH_STATE_FILE
+    if not is_safe_to_open(path):
+        raise Refusal(
+            f"refusing to read publish-state.json through symlink: {path}",
+            detail="symlink exploitation guard",
+        )
     if not path.is_file():
         return None
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        parsed = json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
         raise ArtifactError(
             "publish-state.json is not valid JSON",
             detail=str(exc),
         ) from exc
+    if not isinstance(parsed, dict):
+        raise ArtifactError(
+            "publish-state.json must be a JSON object",
+            detail=f"got {type(parsed).__name__}",
+        )
+    return parsed
 
 
 def write_publish_state(project_root: str | Path, data: dict[str, Any]) -> Path:
@@ -717,8 +781,7 @@ def write_publish_state(project_root: str | Path, data: dict[str, Any]) -> Path:
     """
     root = Path(project_root)
     path = root / CONTROL_DIR / _PUBLISH_STATE_FILE
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    _atomic_write_text(path, json.dumps(data, indent=2) + "\n")
     return path
 
 
@@ -785,13 +848,43 @@ def next_id(project_root: str | Path, record_type: str) -> str:
             detail="supported types: work-order, run, assessment, decision, concept",
         )
 
-    if not directory.is_dir():
-        return f"{prefix}-001"
+    control_dir = root / CONTROL_DIR
+    control_dir.mkdir(parents=True, exist_ok=True)
+    counter_path = control_dir / f".counter-{record_type}"
+    if not is_safe_to_open(counter_path):
+        raise Refusal(
+            f"refusing to use symlinked ID counter: {counter_path}",
+            detail="symlink exploitation guard",
+        )
 
-    max_num = 0
-    for path in directory.glob("*.json"):
-        m = pattern.match(path.stem)
-        if m:
-            max_num = max(max_num, int(m.group(1)))
+    with _NEXT_ID_LOCK:
+        open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(counter_path), open_flags, 0o644)
+        with os.fdopen(fd, "r+", encoding="utf-8") as fh:
+            if fcntl is not None:
+                fcntl.flock(fh, fcntl.LOCK_EX)
+            try:
+                fh.seek(0)
+                raw = fh.read().strip()
+                try:
+                    stored_max = int(raw) if raw else 0
+                except ValueError:
+                    stored_max = 0
 
-    return f"{prefix}-{max_num + 1:03d}"
+                scanned_max = 0
+                if directory.is_dir():
+                    for path in directory.glob("*.json"):
+                        m = pattern.match(path.stem)
+                        if m:
+                            scanned_max = max(scanned_max, int(m.group(1)))
+
+                allocated = max(stored_max, scanned_max) + 1
+                fh.seek(0)
+                fh.truncate()
+                fh.write(f"{allocated}\n")
+                fh.flush()
+            finally:
+                if fcntl is not None:
+                    fcntl.flock(fh, fcntl.LOCK_UN)
+
+    return f"{prefix}-{allocated:03d}"

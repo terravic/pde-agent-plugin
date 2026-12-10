@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import json
-import shlex
+import os
 import sys
 from pathlib import Path
 
@@ -40,8 +40,13 @@ def main() -> int:
         )
         return 2
 
-    cmd_str = " ".join(shlex.quote(arg) for arg in sys.argv[1:])
-    result = pkde_exec(cmd_str)
+    result = pkde_exec(
+        sys.argv[1:],
+        work_order_id=os.environ.get("PKDE_WORK_ORDER_ID") or None,
+        agent_role=os.environ.get("PKDE_AGENT_ROLE") or None,
+        run_id=os.environ.get("PKDE_RUN_ID") or None,
+        agent_slug=os.environ.get("PKDE_AGENT_SLUG") or None,
+    )
     print(json.dumps(result, indent=2))
     return 0 if result.get("ok") else int(result.get("exit_code") or 1)
 

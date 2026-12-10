@@ -1,6 +1,6 @@
 ---
 name: pkde-head-of-discovery
-description: Head Of Discovery -- Head of Discovery -- persistent strategic advisor that monitors program trajectory and optionally counsels the Science Program Lead; holds no decision authority, blocks nothing, gates nothing
+description: Head Of Discovery -- Persistent strategic advisor that monitors program trajectory and optionally counsels the Science Program Lead; holds no decision authority, blocks nothing, gates nothing
 mainAgent: false
 subagent: true
 model: inherit

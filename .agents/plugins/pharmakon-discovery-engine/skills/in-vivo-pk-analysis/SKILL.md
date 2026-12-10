@@ -114,7 +114,6 @@ The following standing qualifiers were moved from mandatory relays to
 `method_caveat` sidecar fields per the always-true rule
 (tool-design-guidance section 5.1, exit 2). They appear in the
 `.meta.json` as the `method_caveat` key, not as relay codes.
-See #146.
 
 - **NCA linearity**: NCA assumes dose-proportional exposure (linear
   PK). Recorded as `method_caveat` on every `nca` sidecar.
@@ -185,12 +184,13 @@ estimate, and do not proceed on an assumed result.
   The `pk.single_species_scaling` relay is a Stop, not a Qualifier.
   Single-species allometry uses published average exponents with no
   regression fit -- confidence is inherently low.
-- **Omitting the linearity assumption from NCA findings.** The
-  `pk.nca_assumes_linearity` relay fires on every NCA run. NCA
-  parameters are dose-specific if the compound shows nonlinear PK.
+- **Omitting the linearity assumption from NCA findings.** Every NCA
+  `.meta.json` sidecar records a `method_caveat` noting that NCA
+  assumes linear PK; parameters are dose-specific if the compound
+  shows nonlinear PK.
 - **Treating "possible interaction" as "a DDI exists".** The static
-  model is worst-case by design. The `pk.ddi_static_model` relay
-  exists for this -- "possible interaction" means "do a clinical
+  model is worst-case by design, as recorded in the DDI `.meta.json`
+  `method_caveat` -- "possible interaction" means "do a clinical
   DDI study".
 - **Inventing a therapeutic_exposure_adequacy value.** This
   threshold is UNRESOLVED. The analysis records the gap. Do not

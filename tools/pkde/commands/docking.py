@@ -495,20 +495,28 @@ def _convert_receptor_to_pdbqt(
     if altloc == "highest":
         effective_altloc = _resolve_highest_occupancy_altloc(structure_path)
 
-    completed = subprocess.run(
-        [
-            script,
-            "--read_with_prody",
-            str(structure_path),
-            "--default_altloc",
-            effective_altloc,
-            "-p",
-            str(output_path),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        completed = subprocess.run(
+            [
+                script,
+                "--read_with_prody",
+                str(structure_path),
+                "--default_altloc",
+                effective_altloc,
+                "-p",
+                str(output_path),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=300,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ArtifactError(
+            f"mk_prepare_receptor.py timed out after 300s for {structure_path.name}",
+            remedy="check that the structure is not unusually large or corrupted",
+        ) from exc
 
     if completed.returncode != 0:
         raw_detail = (completed.stderr or completed.stdout or "no output").strip()[:500]
@@ -561,11 +569,13 @@ def _vina_version(vina_path: str) -> str | None:
             [vina_path, "--version"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            timeout=15,
             check=False,
         )
         version = result.stdout.strip() or result.stderr.strip()
         return version or None
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         return None
 
 
@@ -581,12 +591,20 @@ def _convert_ligand_to_pdbqt(sdf_path: Path, output_path: Path) -> None:
     """
     script = _require_mk_prepare_ligand()
 
-    completed = subprocess.run(
-        [script, "-i", str(sdf_path), "-o", str(output_path)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        completed = subprocess.run(
+            [script, "-i", str(sdf_path), "-o", str(output_path)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=120,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ArtifactError(
+            f"mk_prepare_ligand.py timed out after 120s for {sdf_path.name}",
+            remedy="check that the input ligand SDF/MOL file is valid",
+        ) from exc
 
     if completed.returncode != 0:
         raise ArtifactError(
@@ -1280,12 +1298,20 @@ def run_cmd(
             if flex_pdbqt is not None:
                 cmd.extend(["--flex", str(flex_pdbqt)])
 
-            completed = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+            try:
+                completed = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    timeout=600,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise ArtifactError(
+                    f"Vina timed out after 600s for ligand {ligand_path.name}",
+                    remedy="reduce --exhaustiveness or grid box volume and retry",
+                ) from exc
 
         if completed.returncode != 0:
             raise ArtifactError(

@@ -40,7 +40,7 @@ def run_dupes(run_dir: Path, threshold: float = 0.80) -> str:
     prox_dir = run_dir / "proximity"
     graph_path = prox_dir / "graph.json"
 
-    with open(graph_path) as fh:
+    with open(graph_path, encoding="utf-8") as fh:
         graph_data: dict[str, Any] = json.load(fh)
 
     dupes = find_dupes(graph_data, threshold=threshold)

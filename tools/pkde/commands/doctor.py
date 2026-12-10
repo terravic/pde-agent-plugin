@@ -13,7 +13,9 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import importlib
 import json
+import math
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import sys
@@ -22,8 +24,9 @@ from dataclasses import dataclass, field
 import click
 
 from ..common import AppState, pass_state
-from ..core import env, envstamp
-from ..core.errors import PkDEError
+from ..core import env, envstamp, http
+from ..core.errors import PkDEError, UsageError
+from ..core.paths import is_safe_to_open
 from ..core.thresholds import UNRESOLVED, declared_sets
 from ..core.toolchain import check_integrity
 
@@ -328,11 +331,11 @@ def _check_env_source(report: Report) -> None:
 
     report.add(
         "environment source",
-        WARN,
-        f"provisioned from {short}; reachability not checked (no repository here)",
-        "run this from a checkout of the tools tree to verify the commit is "
-        "on origin -- this container cannot answer it",
-        kind=HOUSEKEEPING,
+        INFO,
+        f"provisioned from {short}; reachability not checked (no repository or remote ref here)",
+        "run `pkde env stamp` from a git checkout with origin refs to verify "
+        "commit reachability",
+        kind=CAVEAT,
     )
 
 
@@ -398,8 +401,13 @@ def _check_env_partition(report: Report, state: AppState) -> None:
             break
         scanned += 1
         try:
-            recorded = json.loads(path.read_text())["env_version"]
-        except (OSError, ValueError, KeyError):
+            if not is_safe_to_open(path):
+                raise OSError(f"refusing symlink sidecar: {path}")
+            parsed = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(parsed, dict) or not isinstance(parsed.get("env_version"), str):
+                raise TypeError("sidecar must be a JSON object with string env_version")
+            recorded = parsed["env_version"]
+        except (OSError, ValueError, KeyError, TypeError):
             unreadable.append(path.name)
             continue
         counts[recorded] = counts.get(recorded, 0) + 1
@@ -501,11 +509,11 @@ def _check_packages(report: Report) -> None:
 _PROVISIONED_BINARIES = {
     "fpocket": (
         "pocket detection -- `pkde pocket run` will use the built-in Python `geometric` fallback backend",
-        "optional: re-provision with `tools/install.sh --binaries-only` for native fpocket",
+        "optional: install native fpocket via your system package manager or conda/mamba",
     ),
     "vina": (
         "docking -- structural-biologist and computational-chemist skills",
-        "re-provision with `tools/install.sh --binaries-only`",
+        "install AutoDock Vina (`vina`) via your system package manager or conda/mamba",
     ),
     "hypex": (
         "hypothesis-explorer datastore lifecycle -- tournament management "
@@ -558,6 +566,28 @@ _HELP_MARKERS = {
 _BINARY_HELP_CACHE: dict[str, tuple[int, str, str, str | None]] = {}
 
 
+def _resolve_hypex_schema_dir(binary_path: str) -> tuple[Path | None, str | None]:
+    """Verify hypex schema directory resolution matches runtime expectations."""
+    configured = (os.environ.get("HYPEX_SCHEMA_DIR") or "").strip()
+    if configured:
+        cand = Path(configured).expanduser()
+        if (cand / "hypothesis.schema.json").is_file():
+            return cand, None
+        return None, f"HYPEX_SCHEMA_DIR={configured!r} is missing hypothesis.schema.json"
+
+    bin_resolved = Path(binary_path).resolve()
+    candidates = [
+        env.tools_home() / "vendor" / "hypex" / "hypothesis-explorer" / "schemas",
+        bin_resolved.parent.parent / "share" / "hypex" / "schemas",
+        bin_resolved.parent.parent.parent.parent / "vendor" / "hypex" / "hypothesis-explorer" / "schemas",
+        Path("hypothesis-explorer/schemas"),
+    ]
+    for cand in candidates:
+        if (cand / "hypothesis.schema.json").is_file():
+            return cand, None
+    return None, "hypex schema directory (hypothesis.schema.json) not found"
+
+
 def _probe_binary_help(path: str) -> tuple[int, str, str, str | None]:
     """Run ``<path> --help`` at most once per invocation and return (rc, stdout, stderr, exc_msg)."""
     cached = _BINARY_HELP_CACHE.get(path)
@@ -569,6 +599,7 @@ def _probe_binary_help(path: str) -> tuple[int, str, str, str | None]:
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
             timeout=3,
         )
         entry = (result.returncode, result.stdout or "", result.stderr or "", None)
@@ -618,6 +649,17 @@ def _validate_script_capability(
     if returncode == 0 and (
         expected_help is None or expected_help in stdout
     ):
+        if binary == "hypex":
+            schema_dir, schema_err = _resolve_hypex_schema_dir(path)
+            if schema_dir is None:
+                report.add(
+                    f"binary {binary}",
+                    WARN,
+                    f"on PATH at {path} but {schema_err}",
+                    "set HYPEX_SCHEMA_DIR or re-run `tools/install.sh --binaries-only`",
+                    kind=CAPABILITY,
+                )
+                return
         report.add(f"binary {binary}", OK, path)
         return
 
@@ -684,7 +726,7 @@ def _check_binaries(report: Report) -> None:
                     f"binary {binary}",
                     WARN,
                     f"present at {path} but not on PATH",
-                    f"source {env.tools_home()}/env.sh before invoking tools that shell out",
+                    f"source {env.tools_home().parent / 'bin' / 'env.sh'} before invoking tools that shell out",
                     kind=CAVEAT if binary == "fpocket" else CAPABILITY,
                 )
                 continue
@@ -759,13 +801,24 @@ def _check_credentials(report: Report) -> None:
             kind=HOUSEKEEPING,
         )
 
-    # --- Cloud credentials: try ADC resolution ---
-    if os.environ.get("CLOUD_APPLICATION_CREDENTIALS"):
-        report.add(
-            "credential CLOUD",
-            OK,
-            "CLOUD_APPLICATION_CREDENTIALS set (explicit service-account key)",
-        )
+    # --- Cloud credentials: verify explicit file exists before ADC fallback ---
+    cloud_cred_env = (os.environ.get("CLOUD_APPLICATION_CREDENTIALS") or "").strip()
+    if cloud_cred_env:
+        cred_path = Path(cloud_cred_env).expanduser()
+        if cred_path.is_file() and is_safe_to_open(cred_path):
+            report.add(
+                "credential CLOUD",
+                OK,
+                "CLOUD_APPLICATION_CREDENTIALS set (explicit service-account key)",
+            )
+        else:
+            report.add(
+                "credential CLOUD",
+                WARN,
+                f"CLOUD_APPLICATION_CREDENTIALS points to missing or unreadable file: {cloud_cred_env}",
+                "point CLOUD_APPLICATION_CREDENTIALS to a valid JSON key file or unset it to use ADC",
+                kind=CAPABILITY,
+            )
         return
 
     try:
@@ -816,41 +869,64 @@ def _check_thresholds(report: Report) -> None:
 
 
 def _check_pacing(report: Report) -> None:
-    """Report which HTTP pacing tier is active."""
-    from ..core.http import _PACE_DIR, _PACE_TIER
+    """Report which HTTP pacing tier is active without creating CWD directories."""
+    pace_dir, pace_tier, pace_err = http.resolve_pace_state(create=False)
 
-    if _PACE_TIER == "shared":
+    if pace_tier == "shared":
         report.add(
             "HTTP pacing",
             OK,
-            f"shared -- cross-container coordination active ({_PACE_DIR})",
+            f"shared -- cross-container coordination active ({pace_dir})",
             kind=CAPABILITY,
         )
-    elif _PACE_TIER == "local":
+    elif pace_tier == "invalid":
         report.add(
             "HTTP pacing",
             WARN,
-            f"container-local only -- multi-agent fan-out will multiply rates ({_PACE_DIR})",
+            f"invalid PKDE_PACE_DIR ({pace_dir}): {pace_err or 'not a writable directory'}",
+            "set PKDE_PACE_DIR to a writable directory or unset it",
+            kind=CAPABILITY,
+        )
+    elif pace_tier == "local":
+        report.add(
+            "HTTP pacing",
+            WARN,
+            f"container-local only -- multi-agent fan-out will multiply rates ({pace_dir})",
             kind=CAVEAT,
         )
     else:
+        detail = f"in-memory only -- no cross-invocation coordination (attempted: {pace_dir})"
+        if pace_err:
+            detail = f"{detail}; {pace_err}"
         report.add(
             "HTTP pacing",
             WARN,
-            f"in-memory only -- no cross-invocation coordination (attempted: {_PACE_DIR})",
+            detail,
             kind=CAVEAT,
         )
 
 
 def _doctor_http_timeout() -> float:
-    try:
-        return float(os.environ.get("PKDE_DOCTOR_HTTP_TIMEOUT", "2.5"))
-    except ValueError:
+    raw = os.environ.get("PKDE_DOCTOR_HTTP_TIMEOUT")
+    if raw is None or not raw.strip():
         return 2.5
+    try:
+        val = float(raw.strip())
+    except ValueError as exc:
+        raise UsageError(
+            f"invalid PKDE_DOCTOR_HTTP_TIMEOUT={raw!r}",
+            remedy="set PKDE_DOCTOR_HTTP_TIMEOUT to a positive finite number of seconds",
+        ) from exc
+    if not math.isfinite(val) or val <= 0:
+        raise UsageError(
+            f"PKDE_DOCTOR_HTTP_TIMEOUT must be a positive finite number, got {raw!r}",
+            remedy="set PKDE_DOCTOR_HTTP_TIMEOUT to a positive number of seconds (e.g. 2.5)",
+        )
+    return val
 
 
 def _is_forced_offline() -> bool:
-    return os.environ.get("PKDE_OFFLINE", "").strip().lower() in ("1", "true", "yes")
+    return http.is_offline()
 
 
 def _check_gwas_catalog(report: Report) -> bool:
@@ -1285,6 +1361,11 @@ def _check_hypothesis_strategies(report: Report) -> None:
         marker = _HELP_MARKERS[tool]
         if exc_msg is not None or returncode != 0 or marker not in stdout:
             missing.append(tool)
+            continue
+        if tool == "hypex":
+            schema_dir, _ = _resolve_hypex_schema_dir(path)
+            if schema_dir is None:
+                missing.append("hypex(schemas)")
 
     if not missing:
         report.add(
@@ -1429,7 +1510,10 @@ def get_capability_snapshot() -> dict[str, str]:
             returncode, stdout, _stderr, exc_msg = _probe_binary_help(path)
             marker = _HELP_MARKERS.get(binary)
             if exc_msg is None and returncode == 0 and (marker is None or marker in stdout):
-                snapshot[binary] = "available"
+                if binary == "hypex" and _resolve_hypex_schema_dir(path)[0] is None:
+                    snapshot[binary] = "unavailable"
+                else:
+                    snapshot[binary] = "available"
             else:
                 snapshot[binary] = "unavailable"
         else:
@@ -1462,8 +1546,14 @@ def get_capability_snapshot() -> dict[str, str]:
             snapshot["alphagenome_credential"] = "unavailable"
 
     # --- Cloud ---
-    if os.environ.get("CLOUD_APPLICATION_CREDENTIALS"):
-        snapshot["cloud_credential"] = "available"
+    cloud_cred_env = (os.environ.get("CLOUD_APPLICATION_CREDENTIALS") or "").strip()
+    if cloud_cred_env:
+        cred_path = Path(cloud_cred_env).expanduser()
+        snapshot["cloud_credential"] = (
+            "available"
+            if (cred_path.is_file() and is_safe_to_open(cred_path))
+            else "unavailable"
+        )
     else:
         try:
             cloud_auth = importlib.import_module("cloud_auth")
@@ -1599,6 +1689,7 @@ def doctor(state: AppState, as_json: bool, strict: bool) -> None:
     PKDE_PROJECT explicitly.
     """
     _BINARY_HELP_CACHE.clear()
+    _doctor_http_timeout()  # Validate PKDE_DOCTOR_HTTP_TIMEOUT at the boundary.
     report = Report()
     _check_python(report)
     _check_toolchain_integrity(report)

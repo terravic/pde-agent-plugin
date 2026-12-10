@@ -26,23 +26,16 @@ from pathlib import Path
 # Detection marker injected into themed pages.
 THEME_MARKER = "<!-- pkde-theme-system -->"
 
-# Web Fonts -- one <link> tag loading all theme families.
-WEB_FONTS_LINK = (
-    '<link rel="preconnect" href="https://fonts.cdn.example.org">'
-    '<link rel="preconnect" href="https://static-fonts.cdn.example.org" crossorigin>'
-    '<link href="https://fonts.cdn.example.org/css2?'
-    "family=Inter:wght@400;500;600;700&"
-    "family=Merriweather:wght@400;700&"
-    "family=Fira+Code:wght@400;500&"
-    'display=swap" rel="stylesheet">'
-)
+# Offline-isolated: rely on system font stacks in THEME_CSS (zero external requests).
+WEB_FONTS_LINK = ""
 
 # Inline script placed in <head> -- applies saved theme before first paint
 # so the page never flashes in the wrong colours (FOUC prevention).
 FOUC_SCRIPT = (
     "<script>"
-    "(function(){var t=localStorage.getItem('pkde-theme');"
-    "if(t)document.documentElement.setAttribute('data-theme',t)})()"
+    "(function(){try{var t=localStorage.getItem('pkde-theme');"
+    "if(t)document.documentElement.setAttribute('data-theme',t)}"
+    "catch(e){}})()"
     "</script>"
 )
 
@@ -325,13 +318,14 @@ THEME_SCRIPT = """\
 (function() {
   var sel = document.getElementById('pkde-theme-select');
   if (!sel) return;
-  var saved = localStorage.getItem('pkde-theme') || 'clean';
+  var saved = 'clean';
+  try { saved = localStorage.getItem('pkde-theme') || 'clean'; } catch (e) {}
   document.documentElement.setAttribute('data-theme', saved);
   sel.value = saved;
   sel.addEventListener('change', function() {
     var t = sel.value;
     document.documentElement.setAttribute('data-theme', t);
-    localStorage.setItem('pkde-theme', t);
+    try { localStorage.setItem('pkde-theme', t); } catch (e) {}
   });
 })();
 </script>"""
@@ -342,18 +336,29 @@ THEME_SCRIPT = """\
 # ---------------------------------------------------------------------------
 
 
+def _is_safe_site_file(path: Path, resolved_root: Path) -> bool:
+    """Return True iff *path* is a non-symlink file confined inside *resolved_root*."""
+    if path.is_symlink():
+        return False
+    try:
+        resolved = path.resolve(strict=True)
+    except OSError:
+        return False
+    return resolved.is_file() and resolved.is_relative_to(resolved_root)
+
+
 def fix_add_themes(site_dir: Path) -> str:
     """Inject theme system into all HTML pages.
 
     Detection guard: skips files that already contain the theme marker comment.
     Returns a status string following the post-build fix convention.
     """
+    resolved_root = site_dir.resolve()
     changed = 0
     skipped = 0
 
     for html_file in sorted(site_dir.rglob("*.html")):
-        # Skip symlinks to prevent symlink exploitation (issue #246).
-        if html_file.is_symlink():
+        if not _is_safe_site_file(html_file, resolved_root):
             continue
         text = html_file.read_text(encoding="utf-8")
 
@@ -372,13 +377,15 @@ def fix_add_themes(site_dir: Path) -> str:
 
         new_text = text
 
-        # 1. Inject marker + Web Fonts + FOUC script + theme CSS in <head>.
-        head_payload = (
-            f"\n{THEME_MARKER}\n{WEB_FONTS_LINK}\n{FOUC_SCRIPT}\n{THEME_CSS}\n"
-        )
+        # 1. Inject marker + optional fonts + FOUC script + theme CSS in <head>.
+        head_parts = [THEME_MARKER]
+        if WEB_FONTS_LINK:
+            head_parts.append(WEB_FONTS_LINK)
+        head_parts.extend([FOUC_SCRIPT, THEME_CSS])
+        head_payload = "\n" + "\n".join(head_parts) + "\n"
         new_text = re.sub(
             r"(<head[^>]*>)",
-            r"\1" + head_payload,
+            lambda m: m.group(1) + head_payload,
             new_text,
             count=1,
             flags=re.IGNORECASE,
@@ -389,7 +396,7 @@ def fix_add_themes(site_dir: Path) -> str:
         if re.search(r"</nav>", new_text, re.IGNORECASE):
             new_text = re.sub(
                 r"(</nav>)",
-                THEME_CHOOSER + r"\1",
+                lambda m: THEME_CHOOSER + m.group(1),
                 new_text,
                 count=1,
                 flags=re.IGNORECASE,
@@ -398,7 +405,7 @@ def fix_add_themes(site_dir: Path) -> str:
         elif re.search(r"</header>", new_text, re.IGNORECASE):
             new_text = re.sub(
                 r"(</header>)",
-                THEME_CHOOSER + r"\1",
+                lambda m: THEME_CHOOSER + m.group(1),
                 new_text,
                 count=1,
                 flags=re.IGNORECASE,
@@ -409,7 +416,7 @@ def fix_add_themes(site_dir: Path) -> str:
             # No nav or header element -- place chooser right after <body>.
             new_text = re.sub(
                 r"(<body[^>]*>)",
-                r"\1\n" + THEME_CHOOSER,
+                lambda m: m.group(1) + "\n" + THEME_CHOOSER,
                 new_text,
                 count=1,
                 flags=re.IGNORECASE,
@@ -418,7 +425,7 @@ def fix_add_themes(site_dir: Path) -> str:
         # 3. Inject theme switching script before </body>.
         new_text = re.sub(
             r"(</body>)",
-            THEME_SCRIPT + r"\n\1",
+            lambda m: THEME_SCRIPT + "\n" + m.group(1),
             new_text,
             count=1,
             flags=re.IGNORECASE,
