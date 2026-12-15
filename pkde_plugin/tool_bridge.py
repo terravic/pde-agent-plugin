@@ -58,10 +58,12 @@ from pkde.commands.dashboard import (  # noqa: E402
     build_dashboard_html,
     ensure_dashboard_server,
     log_agent_message,
+    read_active_project_pointer,
     record_active_project,
 )
 from pkde.core import controlstore  # noqa: E402
 from pkde.core.context import init_project  # noqa: E402
+from pkde.core.paths import is_safe_to_open  # noqa: E402
 
 
 def _utc_now() -> str:
@@ -95,28 +97,7 @@ def _resolve_pkde_python() -> str:
 def _resolve_active_pointer_workspace() -> Path | None:
     if os.environ.get("PKDE_DISABLE_ACTIVE_POINTER") == "1":
         return None
-    ptr = REPO_ROOT / ".pkde-workspace" / "active-project.json"
-    if not ptr.is_file():
-        return None
-    try:
-        data = json.loads(ptr.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            return None
-        raw_ptr = str(data.get("project_root", "")).strip()
-        if not raw_ptr or raw_ptr == ".":
-            return None
-        cand_path = Path(raw_ptr).expanduser()
-        cand = (
-            cand_path.resolve()
-            if cand_path.is_absolute()
-            else (REPO_ROOT / cand_path).resolve()
-        )
-        resolved_repo = REPO_ROOT.resolve()
-        if cand != resolved_repo and cand.is_relative_to(resolved_repo) and (cand / ".pkde").is_dir():
-            return cand
-    except Exception:
-        pass
-    return None
+    return read_active_project_pointer(REPO_ROOT, allow_repo_root=False)
 
 
 def resolve_project_root(project_dir: str | Path | None = None) -> Path:
@@ -244,6 +225,15 @@ def _safe_build_dashboard(
         return None, {"error": err}
 
 
+def _exec_error(project_root: Path, message: str, *, exit_code: int = 2) -> dict[str, Any]:
+    return {
+        "ok": False,
+        "exit_code": exit_code,
+        "error": message,
+        "project_dir": str(project_root),
+    }
+
+
 def pkde_exec(
     command: str | list[str],
     project_dir: str | None = None,
@@ -260,13 +250,7 @@ def pkde_exec(
         try:
             tokens = shlex.split(str(command).strip())
         except ValueError as exc:
-            project_root = resolve_project_root(project_dir)
-            return {
-                "ok": False,
-                "exit_code": 2,
-                "error": f"Invalid command syntax: {exc}",
-                "project_dir": str(project_root),
-            }
+            return _exec_error(resolve_project_root(project_dir), f"Invalid command syntax: {exc}")
     if tokens and tokens[0] in ("pkde", "./bin/pkde", "bin/pkde"):
         tokens = tokens[1:]
 
@@ -295,14 +279,12 @@ def pkde_exec(
         run_id=run_id,
         agent_slug=agent_slug,
     )
+    # pkde_exec controls dashboard refreshes itself via auto_refresh_dashboard;
+    # suppress the child CLI's duplicate post-command dashboard rebuild.
+    env["PKDE_NO_AUTO_DASHBOARD"] = "1"
 
     if not tokens:
-        return {
-            "ok": False,
-            "exit_code": 2,
-            "error": "Empty command passed to pkde_exec",
-            "project_dir": str(project_root),
-        }
+        return _exec_error(project_root, "Empty command passed to pkde_exec")
 
     # Prevent foreground HTTP server commands from blocking the agent harness indefinitely.
     if len(tokens) >= 2 and tokens[0] == "dashboard" and tokens[1] == "serve":
@@ -311,30 +293,21 @@ def pkde_exec(
     try:
         py_exe = _resolve_pkde_python()
     except RuntimeError as exc:
-        return {
-            "ok": False,
-            "exit_code": 2,
-            "error": str(exc),
-            "project_dir": str(project_root),
-        }
+        return _exec_error(project_root, str(exc))
 
     raw_timeout = os.environ.get("PKDE_EXEC_TIMEOUT", "180").strip()
     try:
         timeout_sec = float(raw_timeout)
     except ValueError:
-        return {
-            "ok": False,
-            "exit_code": 2,
-            "error": f"Invalid PKDE_EXEC_TIMEOUT: {raw_timeout!r} (must be a positive number)",
-            "project_dir": str(project_root),
-        }
+        return _exec_error(
+            project_root,
+            f"Invalid PKDE_EXEC_TIMEOUT: {raw_timeout!r} (must be a positive number)",
+        )
     if not math.isfinite(timeout_sec) or timeout_sec <= 0:
-        return {
-            "ok": False,
-            "exit_code": 2,
-            "error": f"Invalid PKDE_EXEC_TIMEOUT: {raw_timeout!r} (must be a finite positive number)",
-            "project_dir": str(project_root),
-        }
+        return _exec_error(
+            project_root,
+            f"Invalid PKDE_EXEC_TIMEOUT: {raw_timeout!r} (must be a finite positive number)",
+        )
 
     cmd = [py_exe, "-m", "pkde.cli", "--project", str(project_root), *tokens]
     try:
@@ -587,7 +560,7 @@ def _normalize_workorder_spec(
 
     raw_rc = spec.get("resource_class", "standard")
     resource_class = raw_rc.strip() if isinstance(raw_rc, str) else ""
-    if not resource_class or not controlstore._SAFE_IDENTIFIER_RE.match(resource_class):
+    if not resource_class or not controlstore.is_valid_identifier(resource_class):
         errors.append("resource_class must match ^[A-Za-z0-9_-]+$")
         if not strict:
             resource_class = "standard"
@@ -598,25 +571,25 @@ def _normalize_workorder_spec(
         errors.append("decision_question is required and must be non-empty")
 
     raw_deliverables = spec.get("deliverables")
+    list_l1_paths: list[str] = []
+    list_l0_paths: list[str] = []
     if raw_deliverables is None:
         errors.append(
             "deliverables are required: declare layer_1 findings report path(s) "
             "and layer_0_classes (or set synthesis_only: true for synthesis/review work orders)"
         )
     elif isinstance(raw_deliverables, list):
-        l1 = [
-            p.strip()
-            for p in raw_deliverables
-            if isinstance(p, str) and p.strip().startswith("findings/") and len(p.strip()) > len("findings/")
-        ]
-        l0 = [
-            p.strip()
-            for p in raw_deliverables
-            if isinstance(p, str) and p.strip().startswith("raw/") and len(p.strip()) > len("raw/")
-        ]
-        if not l1:
+        for p in raw_deliverables:
+            if not isinstance(p, str):
+                continue
+            cleaned = p.strip()
+            if cleaned.startswith("findings/") and len(cleaned) > len("findings/"):
+                list_l1_paths.append(cleaned)
+            elif cleaned.startswith("raw/") and len(cleaned) > len("raw/"):
+                list_l0_paths.append(cleaned)
+        if not list_l1_paths:
             errors.append("deliverables must include at least one findings/<...>.md Layer 1 report")
-        if not l0:
+        if not list_l0_paths:
             errors.append(
                 "deliverables must include at least one raw/<class>/... Layer 0 artifact "
                 "(list form cannot declare synthesis_only; use the mapping form)"
@@ -670,17 +643,15 @@ def _normalize_workorder_spec(
         context = {"content": decision_question, "artifact_links": []}
 
     if isinstance(raw_deliverables, list):
-        l0_paths = [str(p).strip() for p in raw_deliverables if isinstance(p, str) and p.strip().startswith("raw/")]
-        l1_paths = [str(p).strip() for p in raw_deliverables if isinstance(p, str) and p.strip().startswith("findings/")]
         l0_classes: list[str] = []
-        for p in l0_paths:
+        for p in list_l0_paths:
             parts = Path(p).parts
             if len(parts) >= 2 and parts[1] not in l0_classes:
                 l0_classes.append(parts[1])
         deliverables = {
-            "layer_0": l0_paths,
+            "layer_0": list_l0_paths,
             "layer_0_classes": l0_classes,
-            "layer_1": l1_paths,
+            "layer_1": list_l1_paths,
         }
     elif isinstance(raw_deliverables, dict):
         deliverables = dict(raw_deliverables)
@@ -762,11 +733,15 @@ def _lease_lock(project_root: Path, resource_class: str) -> Iterator[None]:
     leases_dir = project_root / ".pkde" / "control" / "leases"
     leases_dir.mkdir(parents=True, exist_ok=True)
     lock_path = leases_dir / f".{resource_class}.lock"
+    if not is_safe_to_open(lock_path):
+        raise OSError(f"refusing to open symlinked lease lock: {lock_path}")
     with _LEASE_THREAD_LOCK:
         if fcntl is None:
             yield
             return
-        with lock_path.open("a+", encoding="utf-8") as fh:
+        open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(lock_path), open_flags, 0o644)
+        with os.fdopen(fd, "a+", encoding="utf-8") as fh:
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
             try:
                 yield
@@ -790,7 +765,7 @@ def _expire_lease_if_stale(
         return False
     lease["state"] = "expired"
     lease["expired_at"] = _utc_now()
-    controlstore._atomic_write_text(lease_path, json.dumps(lease, indent=2) + "\n")
+    controlstore.atomic_write_text(lease_path, json.dumps(lease, indent=2) + "\n")
     controlstore.append_event(
         project_root,
         {
@@ -819,7 +794,7 @@ def _is_resource_lease_busy(
     """
     if not resource_class or resource_class == "standard":
         return False, None
-    lease_candidate = controlstore._record_path(project_root, "lease", resource_class)
+    lease_candidate = controlstore.record_path(project_root, "lease", resource_class)
     if not lease_candidate.is_file():
         return False, None
     try:
@@ -853,7 +828,7 @@ def _acquire_resource_lease(
     if not resource_class or resource_class == "standard":
         return True, None, None
 
-    lease_path = controlstore._record_path(project_root, "lease", resource_class)
+    lease_path = controlstore.record_path(project_root, "lease", resource_class)
     with _lease_lock(project_root, resource_class):
         busy, existing = _is_resource_lease_busy(project_root, resource_class, exclude_wo_id=wo_id)
         if busy:
@@ -894,48 +869,58 @@ def _acquire_resource_lease(
         return True, lease_path, lease_record
 
 
-def _renew_resource_leases_for_wo(project_root: Path, wo_id: str) -> list[dict[str, Any]]:
-    """Extend every held lease owned by *wo_id* by one TTL from now."""
+def _iter_active_wo_leases(
+    project_root: Path, wo_id: str
+) -> Iterator[tuple[Path, dict[str, Any], str, str]]:
+    """Yield ``(lease_file, lease_dict, resource_class, lock_key)`` for held leases of *wo_id*."""
     leases_dir = project_root / ".pkde" / "control" / "leases"
-    renewed: list[dict[str, Any]] = []
     if not leases_dir.is_dir():
-        return renewed
+        return
     for lease_file in sorted(leases_dir.glob("*.json")):
         try:
-            data = json.loads(lease_file.read_text(encoding="utf-8"))
+            lease = json.loads(lease_file.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        if not isinstance(data, dict) or data.get("state") not in ("held", "active"):
+        if not isinstance(lease, dict) or lease.get("state") not in ("held", "active"):
             continue
-        if (data.get("work_order_id") or data.get("holder_wo_id")) != wo_id:
+        if (lease.get("work_order_id") or lease.get("holder_wo_id")) != wo_id:
             continue
-        rc = str(data.get("resource") or data.get("resource_class") or lease_file.stem)
+        rc = str(lease.get("resource") or lease.get("resource_class") or lease_file.stem)
+        lock_key = rc if controlstore.is_valid_identifier(rc) else lease_file.stem
+        yield lease_file, lease, rc, lock_key
+
+
+def _renew_resource_leases_for_wo(project_root: Path, wo_id: str) -> list[dict[str, Any]]:
+    """Extend every held lease owned by *wo_id* by one TTL from now."""
+    renewed: list[dict[str, Any]] = []
+    for lease_file, lease, _rc, lock_key in _iter_active_wo_leases(project_root, wo_id):
         try:
-            ttl = int(data.get("ttl_minutes") or _lease_ttl_minutes())
+            ttl = int(lease.get("ttl_minutes") or _lease_ttl_minutes())
             if ttl < 1:
                 ttl = _lease_ttl_minutes()
         except (TypeError, ValueError):
             ttl = _lease_ttl_minutes()
-        with _lease_lock(project_root, rc if controlstore._SAFE_IDENTIFIER_RE.match(rc) else lease_file.stem):
-            data["expires_at"] = (
+        with _lease_lock(project_root, lock_key):
+            lease["expires_at"] = (
                 datetime.now(timezone.utc) + timedelta(minutes=ttl)
             ).strftime("%Y-%m-%dT%H:%M:%SZ")
-            data["extensions"] = int(data.get("extensions", 0)) + 1
-            controlstore._atomic_write_text(lease_file, json.dumps(data, indent=2) + "\n")
+            lease["extensions"] = int(lease.get("extensions", 0)) + 1
+            controlstore.atomic_write_text(lease_file, json.dumps(lease, indent=2) + "\n")
+        subject = str(lease.get("resource") or lease_file.stem)
         controlstore.append_event(
             project_root,
             {
                 "type": "lease.renewed",
-                "subject_id": str(data.get("resource") or lease_file.stem),
+                "subject_id": subject,
                 "actor": wo_id,
-                "detail": {"expires_at": data["expires_at"], "extensions": data["extensions"]},
+                "detail": {"expires_at": lease["expires_at"], "extensions": lease["extensions"]},
             },
         )
         renewed.append(
             {
-                "resource": data.get("resource") or lease_file.stem,
-                "expires_at": data["expires_at"],
-                "extensions": data["extensions"],
+                "resource": lease.get("resource") or lease_file.stem,
+                "expires_at": lease["expires_at"],
+                "extensions": lease["extensions"],
             }
         )
     return renewed
@@ -943,33 +928,22 @@ def _renew_resource_leases_for_wo(project_root: Path, wo_id: str) -> list[dict[s
 
 def _release_resource_leases_for_wo(project_root: Path, wo_id: str) -> list[str]:
     """Release any active resource leases held by *wo_id*."""
-    leases_dir = project_root / ".pkde" / "control" / "leases"
     released: list[str] = []
-    if not leases_dir.is_dir():
-        return released
-
-    for lease_file in sorted(leases_dir.glob("*.json")):
-        try:
-            data = json.loads(lease_file.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        holder = data.get("work_order_id") or data.get("holder_wo_id") if isinstance(data, dict) else None
-        if isinstance(data, dict) and holder == wo_id and data.get("state") in ("held", "active"):
-            rc = str(data.get("resource") or data.get("resource_class") or lease_file.stem)
-            with _lease_lock(project_root, rc if controlstore._SAFE_IDENTIFIER_RE.match(rc) else lease_file.stem):
-                data["state"] = "released"
-                data["released_at"] = _utc_now()
-                controlstore._atomic_write_text(lease_file, json.dumps(data, indent=2) + "\n")
-            released.append(rc)
-            controlstore.append_event(
-                project_root,
-                {
-                    "type": "lease.released",
-                    "subject_id": rc,
-                    "actor": wo_id,
-                    "detail": {"resource_class": rc},
-                },
-            )
+    for lease_file, lease, rc, lock_key in _iter_active_wo_leases(project_root, wo_id):
+        with _lease_lock(project_root, lock_key):
+            lease["state"] = "released"
+            lease["released_at"] = _utc_now()
+            controlstore.atomic_write_text(lease_file, json.dumps(lease, indent=2) + "\n")
+        released.append(rc)
+        controlstore.append_event(
+            project_root,
+            {
+                "type": "lease.released",
+                "subject_id": rc,
+                "actor": wo_id,
+                "detail": {"resource_class": rc},
+            },
+        )
     return released
 
 
@@ -1648,6 +1622,11 @@ def pkde_manage_cohort(
                 "error": "an explicit run_id can only be bound together with a single work order",
             }
         latest_wos = _latest_wo_records_by_id(project_root)
+        runs_by_wo_rev: dict[tuple[Any, Any], list[dict[str, Any]]] = {}
+        for r in controlstore.list_records(project_root, "run"):
+            runs_by_wo_rev.setdefault(
+                (r.get("work_order_id"), r.get("work_order_revision")), []
+            ).append(r)
         bound_records: list[dict[str, Any]] = []
         unmatched: list[dict[str, str]] = []
         for wid, conv_id in parsed_bindings.items():
@@ -1658,13 +1637,7 @@ def pkde_manage_cohort(
             rev = int(wo_rec.get("revision", 1))
             wo_ident = f"{wid}-r{rev}"
 
-            runs = controlstore.list_records(
-                project_root,
-                "run",
-                lambda r, _w=wid, _rv=rev: (
-                    r.get("work_order_id") == _w and r.get("work_order_revision") == _rv
-                ),
-            )
+            runs = runs_by_wo_rev.get((wid, rev), [])
             target_run: dict[str, Any] | None = None
             if run_id:
                 target_run = next(
@@ -1765,6 +1738,7 @@ def pkde_manage_cohort(
                 work_order_id=wid,
                 project_dir=str(project_root),
                 auto_advance_wave=False,
+                refresh_dashboard=False,
             )
             results.append(res)
         promoted, promotion_failures = _advance_queued_wave(project_root)
@@ -1790,27 +1764,24 @@ def pkde_manage_cohort(
 
     # Default: action == "status"
     latest_wos = _latest_wo_records_by_id(project_root)
-    all_runs = controlstore.list_records(project_root, "run")
+    latest_run_by_wo_rev: dict[tuple[Any, int], dict[str, Any]] = {}
+    for r in controlstore.list_records(project_root, "run"):
+        key = (r.get("work_order_id"), int(r.get("work_order_revision", 1)))
+        prev = latest_run_by_wo_rev.get(key)
+        if prev is None or str(r.get("created_at", "")) > str(prev.get("created_at", "")):
+            latest_run_by_wo_rev[key] = r
+    wo_filter = set(parsed_wo_ids) if parsed_wo_ids else None
     items: list[dict[str, Any]] = []
     by_state: dict[str, int] = {}
 
     for wid in sorted(latest_wos):
-        if parsed_wo_ids and wid not in parsed_wo_ids:
+        if wo_filter is not None and wid not in wo_filter:
             continue
         rec = latest_wos[wid]
         rev = int(rec.get("revision", 1))
         st = str(rec.get("state") or "unknown")
         by_state[st] = by_state.get(st, 0) + 1
-        matching_runs = [
-            r
-            for r in all_runs
-            if r.get("work_order_id") == wid and int(r.get("work_order_revision", 1)) == rev
-        ]
-        latest_run = (
-            max(matching_runs, key=lambda r: str(r.get("created_at", "")))
-            if matching_runs
-            else {}
-        )
+        latest_run = latest_run_by_wo_rev.get((wid, rev), {})
         layer_1_paths = (rec.get("deliverables") or {}).get("layer_1") or []
         l1_ready = bool(layer_1_paths) and all(
             (project_root / p).is_file() for p in layer_1_paths
@@ -1847,6 +1818,7 @@ def pkde_validate_and_gate(
     run_id: str | None = None,
     project_dir: str | None = None,
     auto_advance_wave: bool = True,
+    refresh_dashboard: bool = True,
 ) -> dict[str, Any]:
     """Run the 10-check mechanical validation gate and drive the correction loop.
 
@@ -2001,7 +1973,7 @@ def pkde_validate_and_gate(
         promoted, promotion_failures = (
             _advance_queued_wave(project_root) if auto_advance_wave else ([], [])
         )
-        dashboard_path, _ = _safe_build_dashboard(project_root)
+        dashboard_path = _safe_build_dashboard(project_root)[0] if refresh_dashboard else None
 
         out_payload: dict[str, Any] = {
             "ok": True,
@@ -2051,7 +2023,7 @@ def pkde_validate_and_gate(
                 },
             },
         )
-        dashboard_path, _ = _safe_build_dashboard(project_root)
+        dashboard_path = _safe_build_dashboard(project_root)[0] if refresh_dashboard else None
 
         return {
             "ok": False,
@@ -2118,7 +2090,7 @@ def pkde_validate_and_gate(
                 },
             },
         )
-        dashboard_path, _ = _safe_build_dashboard(project_root)
+        dashboard_path = _safe_build_dashboard(project_root)[0] if refresh_dashboard else None
 
         return {
             "ok": False,
@@ -2140,7 +2112,7 @@ def pkde_validate_and_gate(
     run_fail_error = _fail_run(project_root, run_id, detail_msg)
 
     released_leases = _release_resource_leases_for_wo(project_root, work_order_id)
-    dashboard_path, _ = _safe_build_dashboard(project_root)
+    dashboard_path = _safe_build_dashboard(project_root)[0] if refresh_dashboard else None
 
     return {
         "ok": False,

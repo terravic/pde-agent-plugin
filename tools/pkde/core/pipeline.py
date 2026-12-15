@@ -21,9 +21,16 @@ from pathlib import Path
 from typing import Any
 
 
+_SLUG_UNSAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _clean_slug(text: str) -> str:
+    return _SLUG_UNSAFE_RE.sub("-", text).strip("-.").lower()
+
+
 def slug(smiles: str) -> str:
     """Derive a deterministic, filesystem-safe slug from canonical SMILES."""
-    s = re.sub(r"[^A-Za-z0-9._-]+", "-", smiles).strip("-.").lower()
+    s = _clean_slug(smiles)
     if not s or len(s) < 3 or s in (".", ".."):
         s = "mol-" + hashlib.sha256(smiles.encode("utf-8")).hexdigest()[:16]
     return s[:80]
@@ -32,7 +39,7 @@ def slug(smiles: str) -> str:
 def name_slug(name: str | None, smiles: str) -> str:
     """Return a filesystem-safe identifier from a name or SMILES."""
     if name:
-        s = re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-.").lower()
+        s = _clean_slug(name)
         if s and len(s) >= 2 and s not in (".", ".."):
             return s[:80]
     return slug(smiles)

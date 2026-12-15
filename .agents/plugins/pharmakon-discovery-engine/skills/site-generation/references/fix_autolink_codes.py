@@ -61,23 +61,31 @@ def _strip_boundaries(pattern: str) -> str:
     return pattern.removeprefix(r"\b").removesuffix(r"\b")
 
 
+_PATTERN_CACHE: dict[tuple[bool, tuple[tuple[str, str], ...]], re.Pattern[str]] = {}
+
+
 def _all_codes_pattern(*, stem_mode: bool = False) -> re.Pattern[str] | None:
-    """Build a combined regex from CODE_PATTERNS, or None if empty.
+    """Build (and cache) a combined regex from CODE_PATTERNS, or None if empty.
 
     In *stem_mode* (filename discovery), boundaries allow underscores (e.g.
     ``workorder_WO-001_r2``) and match case-insensitively.
     """
     if not CODE_PATTERNS:
         return None
+    cache_key = (stem_mode, tuple((k, p.pattern) for k, p in CODE_PATTERNS.items()))
+    cached = _PATTERN_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
     alternatives = "|".join(
         f"(?:{_strip_boundaries(p.pattern)})" for p in CODE_PATTERNS.values()
     )
-    if stem_mode:
-        return re.compile(
-            rf"(?<![A-Za-z0-9])({alternatives})(?![A-Za-z0-9])",
-            re.IGNORECASE,
-        )
-    return re.compile(rf"\b({alternatives})\b")
+    compiled = (
+        re.compile(rf"(?<![A-Za-z0-9])({alternatives})(?![A-Za-z0-9])", re.IGNORECASE)
+        if stem_mode
+        else re.compile(rf"\b({alternatives})\b")
+    )
+    _PATTERN_CACHE[cache_key] = compiled
+    return compiled
 
 
 def _is_safe_site_file(path: Path, resolved_root: Path) -> bool:
@@ -102,7 +110,18 @@ def _revision_key(stem: str) -> int:
 # ---------------------------------------------------------------------------
 
 
-def discover_code_urls(site_dir: Path) -> dict[str, str]:
+def _safe_html_files(site_dir: Path) -> list[Path]:
+    resolved_root = site_dir.resolve()
+    return [
+        p for p in sorted(site_dir.rglob("*.html")) if _is_safe_site_file(p, resolved_root)
+    ]
+
+
+def discover_code_urls(
+    site_dir: Path,
+    *,
+    _html_files: list[Path] | None = None,
+) -> dict[str, str]:
     """Scan built HTML filenames to build a code -> relative-URL mapping.
 
     Filename conventions recognised (case-insensitive stem match):
@@ -123,12 +142,10 @@ def discover_code_urls(site_dir: Path) -> dict[str, str]:
     if all_re is None:
         return {}
 
-    resolved_root = site_dir.resolve()
+    html_files = _html_files if _html_files is not None else _safe_html_files(site_dir)
     best: dict[str, tuple[int, str]] = {}
 
-    for html_file in sorted(site_dir.rglob("*.html")):
-        if not _is_safe_site_file(html_file, resolved_root):
-            continue
+    for html_file in html_files:
         stem = html_file.stem  # e.g. "workorder_WO-001_r2"
         match = all_re.search(stem)
         if not match:
@@ -261,18 +278,16 @@ def fix_autolink_codes(site_dir: Path) -> str:
     if all_re is None:
         return "skipped -- no code patterns configured"
 
-    # Step 1: discover code -> URL mapping from filenames.
-    code_urls = discover_code_urls(site_dir)
+    # Step 1: enumerate verified safe HTML files once and discover code -> URL mapping.
+    html_files = _safe_html_files(site_dir)
+    code_urls = discover_code_urls(site_dir, _html_files=html_files)
     if not code_urls:
         return "skipped -- no linkable code pages found in site"
 
-    # Step 2: process each HTML file confined within site_dir.
-    resolved_root = site_dir.resolve()
+    # Step 2: process each verified HTML file.
     changed = 0
 
-    for html_file in sorted(site_dir.rglob("*.html")):
-        if not _is_safe_site_file(html_file, resolved_root):
-            continue
+    for html_file in html_files:
         text = html_file.read_text(encoding="utf-8")
 
         # --- detection guard ---

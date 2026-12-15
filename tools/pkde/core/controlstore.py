@@ -41,7 +41,7 @@ def _is_strict_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def _atomic_write_text(path: Path, text: str) -> None:
+def atomic_write_text(path: Path, text: str) -> None:
     """Atomically write *text* to *path* after rejecting symlinks."""
     path.parent.mkdir(parents=True, exist_ok=True)
     if not is_safe_to_open(path):
@@ -60,6 +60,9 @@ def _atomic_write_text(path: Path, text: str) -> None:
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
+
+
+_atomic_write_text = atomic_write_text
 
 # ---------------------------------------------------------------------------
 # Directory layout
@@ -119,19 +122,27 @@ def _control_path(project_root: Path, record_type: str) -> Path:
 _SAFE_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
-def _record_path(project_root: Path, record_type: str, identifier: str) -> Path:
+def is_valid_identifier(identifier: str) -> bool:
+    """Return True if *identifier* contains only safe record-filename characters."""
+    return bool(_SAFE_IDENTIFIER_RE.match(identifier))
+
+
+def record_path(project_root: Path, record_type: str, identifier: str) -> Path:
     """Full path to a single record file.
 
     Validates that *identifier* contains only safe characters to prevent
     path traversal (e.g. ``../../evil`` writing outside the control dir).
     """
-    if not _SAFE_IDENTIFIER_RE.match(identifier):
+    if not is_valid_identifier(identifier):
         raise SchemaError(
             f"invalid record identifier {identifier!r}",
             detail="identifiers must contain only alphanumeric characters, "
             "hyphens, and underscores",
         )
     return _control_path(project_root, record_type) / f"{identifier}.json"
+
+
+_record_path = record_path
 
 
 # ---------------------------------------------------------------------------
@@ -461,6 +472,43 @@ _VALIDATORS: dict[str, Callable[[dict[str, Any]], list[str]]] = {
 # ---------------------------------------------------------------------------
 
 
+def _read_json_object(
+    path: Path,
+    *,
+    symlink_label: str,
+    label: str,
+    missing_ok: bool = False,
+    missing_msg: str | None = None,
+    missing_remedy: str | None = None,
+) -> dict[str, Any] | None:
+    if not is_safe_to_open(path):
+        raise Refusal(
+            f"refusing to read {symlink_label} through symlink: {path}",
+            detail="symlink exploitation guard",
+        )
+    if not path.is_file():
+        if missing_ok:
+            return None
+        raise ArtifactError(
+            missing_msg or f"{label} not found",
+            detail=f"expected at {path}",
+            remedy=missing_remedy,
+        )
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ArtifactError(
+            f"{label} is not valid JSON",
+            detail=str(exc),
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise ArtifactError(
+            f"{label} must be a JSON object",
+            detail=f"got {type(parsed).__name__}",
+        )
+    return parsed
+
+
 def read_record(
     project_root: str | Path, record_type: str, identifier: str
 ) -> dict[str, Any]:
@@ -486,30 +534,15 @@ def read_record(
         If the file is missing or not valid JSON.
     """
     root = Path(project_root)
-    path = _record_path(root, record_type, identifier)
-    if not is_safe_to_open(path):
-        raise Refusal(
-            f"refusing to read {record_type} record through symlink: {path}",
-            detail="symlink exploitation guard",
-        )
-    if not path.is_file():
-        raise ArtifactError(
-            f"{record_type} record not found: {identifier}",
-            detail=f"expected at {path}",
-            remedy=f"create the {record_type} first",
-        )
-    try:
-        parsed = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        raise ArtifactError(
-            f"{record_type} record is not valid JSON: {identifier}",
-            detail=str(exc),
-        ) from exc
-    if not isinstance(parsed, dict):
-        raise ArtifactError(
-            f"{record_type} record must be a JSON object: {identifier}",
-            detail=f"got {type(parsed).__name__}",
-        )
+    path = record_path(root, record_type, identifier)
+    parsed = _read_json_object(
+        path,
+        symlink_label=f"{record_type} record",
+        label=f"{record_type} record: {identifier}",
+        missing_msg=f"{record_type} record not found: {identifier}",
+        missing_remedy=f"create the {record_type} first",
+    )
+    assert parsed is not None
     return parsed
 
 
@@ -536,9 +569,7 @@ def _default_concept_loader(project_root: Path):
         # Scan for versioned revisions (IC-NNN-r1.json, IC-NNN-r2.json, ...)
         # and return the latest.  Only fall back to the unversioned filename
         # if no revisioned record exists.
-        import re as _re
-
-        revision_re = _re.compile(r"^" + _re.escape(concept_id) + r"-r(\d+)\.json$")
+        revision_re = re.compile(r"^" + re.escape(concept_id) + r"-r(\d+)\.json$")
         best: tuple[int, Path] | None = None
         for p in concepts_dir.iterdir():
             m = revision_re.match(p.name)
@@ -742,26 +773,12 @@ def read_publish_state(project_root: str | Path) -> dict[str, Any] | None:
     """
     root = Path(project_root)
     path = root / CONTROL_DIR / _PUBLISH_STATE_FILE
-    if not is_safe_to_open(path):
-        raise Refusal(
-            f"refusing to read publish-state.json through symlink: {path}",
-            detail="symlink exploitation guard",
-        )
-    if not path.is_file():
-        return None
-    try:
-        parsed = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        raise ArtifactError(
-            "publish-state.json is not valid JSON",
-            detail=str(exc),
-        ) from exc
-    if not isinstance(parsed, dict):
-        raise ArtifactError(
-            "publish-state.json must be a JSON object",
-            detail=f"got {type(parsed).__name__}",
-        )
-    return parsed
+    return _read_json_object(
+        path,
+        symlink_label="publish-state.json",
+        label="publish-state.json",
+        missing_ok=True,
+    )
 
 
 def write_publish_state(project_root: str | Path, data: dict[str, Any]) -> Path:
@@ -794,6 +811,22 @@ _RUN_PREFIX_RE = re.compile(r"^RUN-(\d{3,})")
 _AR_PREFIX_RE = re.compile(r"^AR-(\d{3,})")
 _DR_PREFIX_RE = re.compile(r"^DR-(\d{3,})")
 _IC_PREFIX_RE = re.compile(r"^IC-(\d{3,})")
+
+
+def _scan_max_id(directory: Path, pattern: re.Pattern[str]) -> int:
+    """Return the highest numeric ID matching *pattern* among JSON files in *directory*."""
+    max_id = 0
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if not entry.name.endswith(".json"):
+                    continue
+                m = pattern.match(entry.name[:-5])
+                if m:
+                    max_id = max(max_id, int(m.group(1)))
+    except OSError:
+        return 0
+    return max_id
 
 
 def next_id(project_root: str | Path, record_type: str) -> str:
@@ -871,13 +904,7 @@ def next_id(project_root: str | Path, record_type: str) -> str:
                 except ValueError:
                     stored_max = 0
 
-                scanned_max = 0
-                if directory.is_dir():
-                    for path in directory.glob("*.json"):
-                        m = pattern.match(path.stem)
-                        if m:
-                            scanned_max = max(scanned_max, int(m.group(1)))
-
+                scanned_max = _scan_max_id(directory, pattern)
                 allocated = max(stored_max, scanned_max) + 1
                 fh.seek(0)
                 fh.truncate()

@@ -39,6 +39,23 @@ def _repo_requirements() -> Path | None:
     return None
 
 
+def env_flag(name: str) -> bool:
+    """True when environment variable *name* is set to a truthy flag value."""
+    return (os.environ.get(name) or "").strip().lower() in ("1", "true", "yes")
+
+
+def _read_env_version_marker() -> str | None:
+    """Read and strip ``<tools_home>/ENV_VERSION`` safely, or return None."""
+    marker = tools_home() / "ENV_VERSION"
+    if not (marker.is_file() and is_safe_to_open(marker)):
+        return None
+    try:
+        value = marker.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return value or None
+
+
 def env_version() -> str:
     """Return the environment version string stamped into sidecars.
 
@@ -47,14 +64,9 @@ def env_version() -> str:
       "unpinned-dev:sha256:..." -- developer env, hashed from requirements.txt
       "unpinned-dev:unknown"  -- developer env, no requirements file found
     """
-    marker = tools_home() / "ENV_VERSION"
-    if marker.is_file() and is_safe_to_open(marker):
-        try:
-            value = marker.read_text(encoding="utf-8").strip()
-            if value:
-                return value
-        except OSError:
-            pass
+    value = _read_env_version_marker()
+    if value is not None:
+        return value
 
     req = _repo_requirements()
     if req is not None:
@@ -65,13 +77,7 @@ def env_version() -> str:
 
 def is_provisioned() -> bool:
     """True when running against a provisioned shared tools volume."""
-    marker = tools_home() / "ENV_VERSION"
-    if not (marker.is_file() and is_safe_to_open(marker)):
-        return False
-    try:
-        return bool(marker.read_text(encoding="utf-8").strip())
-    except OSError:
-        return False
+    return _read_env_version_marker() is not None
 
 
 def interpreter_tag() -> str:

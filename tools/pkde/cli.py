@@ -108,7 +108,7 @@ from .commands.workorder import workorder
 from .common import AppState, PkDEGroup, enforce_phase_two
 from .core import provenance
 from .core.context import init_project
-from .core.env import CLI_VERSION
+from .core.env import CLI_VERSION, env_flag
 from .core.errors import ArtifactError, PkDEError
 from .core.paths import is_safe_to_open
 from .core.toolchain import check_integrity
@@ -117,13 +117,20 @@ from .core.toolchain import check_integrity
 class _RootPkDEGroup(PkDEGroup):
     """Root CLI group that loads extension commands lazily once --project is known."""
 
-    def list_commands(self, ctx: click.Context) -> list[str]:
+    def _ensure_extensions(self, ctx: click.Context) -> None:
         try:
             load_extension_commands(self, project_dir=ctx.params.get("project_override"))
         except PkDEError as exc:
             click.echo(exc.render(), err=True)
             sys.exit(exc.exit_code)
+
+    def list_commands(self, ctx: click.Context) -> list[str]:
+        self._ensure_extensions(ctx)
         return super().list_commands(ctx)
+
+    def get_command(self, ctx: click.Context, cmd_name: str) -> click.Command | None:
+        self._ensure_extensions(ctx)
+        return super().get_command(ctx, cmd_name)
 
 
 @click.group(cls=_RootPkDEGroup, context_settings={"help_option_names": ["-h", "--help"]})
@@ -143,15 +150,10 @@ def cli(ctx: click.Context, project_override: str | None) -> None:
     working directory.
     """
     ctx.obj = AppState(project_override=project_override)
-    load_extension_commands(cli, project_dir=project_override)
 
     # One-time dirty-source warning (#127). Suppressible for legitimate
     # development via PKDE_NO_DIRTY_WARNING=1.
-    if os.environ.get("PKDE_NO_DIRTY_WARNING", "").strip().lower() not in (
-        "1",
-        "true",
-        "yes",
-    ):
+    if not env_flag("PKDE_NO_DIRTY_WARNING"):
         tc = check_integrity()
         if tc.modified:
             n = len(tc.modified_files)
@@ -509,6 +511,11 @@ def load_extension_commands(
         candidate_dirs.append(repo_ext_dir)
 
     loaded: list[str] = []
+    # Cache (resolved_path, mtime_ns) -> registered command name per group so
+    # repeated CLI resolutions don't re-exec unchanged extension modules.
+    loaded_cache: dict[Path, tuple[int, str]] = getattr(group, "_pkde_loaded_ext_files", {})
+    setattr(group, "_pkde_loaded_ext_files", loaded_cache)
+
     for cmd_dir in candidate_dirs:
         if not cmd_dir.is_dir():
             continue
@@ -520,6 +527,14 @@ def load_extension_commands(
                     f"refusing to load symlinked extension command: {py_file}",
                     detail="symlink exploitation guard",
                 )
+            resolved_py = py_file.resolve()
+            try:
+                mtime_ns = resolved_py.stat().st_mtime_ns
+            except OSError:
+                mtime_ns = -1
+            cached = loaded_cache.get(resolved_py)
+            if cached is not None and cached[0] == mtime_ns and cached[1] in group.commands:
+                continue
             stem = py_file.stem
             mod_name = f"pkde_ext_cmd_{stem}"
             try:
@@ -543,6 +558,7 @@ def load_extension_commands(
                 if cmd_name not in group.commands:
                     group.add_command(cmd_obj, name=cmd_name)
                     loaded.append(cmd_name)
+                loaded_cache[resolved_py] = (mtime_ns, cmd_name)
 
     if loaded:
         enforce_phase_two(group)
@@ -562,6 +578,8 @@ def _auto_refresh_dashboard_on_command(
     **kwargs: Any,
 ) -> Any:
     """Automatically create/update dashboard.html whenever any pkde command executes."""
+    if env_flag("PKDE_NO_AUTO_DASHBOARD"):
+        return result
     if ctx.invoked_subcommand in ("dashboard", "schema", "relays", "tools", "env"):
         return result
     try:

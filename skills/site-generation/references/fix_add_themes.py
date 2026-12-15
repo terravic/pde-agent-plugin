@@ -26,8 +26,11 @@ from pathlib import Path
 # Detection marker injected into themed pages.
 THEME_MARKER = "<!-- pkde-theme-system -->"
 
-# Offline-isolated: rely on system font stacks in THEME_CSS (zero external requests).
-WEB_FONTS_LINK = ""
+_HEAD_OPEN_RE = re.compile(r"(<head[^>]*>)", re.IGNORECASE)
+_NAV_CLOSE_RE = re.compile(r"(</nav>)", re.IGNORECASE)
+_HEADER_CLOSE_RE = re.compile(r"(</header>)", re.IGNORECASE)
+_BODY_OPEN_RE = re.compile(r"(<body[^>]*>)", re.IGNORECASE)
+_BODY_CLOSE_RE = re.compile(r"(</body>)", re.IGNORECASE)
 
 # Inline script placed in <head> -- applies saved theme before first paint
 # so the page never flashes in the wrong colours (FOUC prevention).
@@ -354,6 +357,7 @@ def fix_add_themes(site_dir: Path) -> str:
     Returns a status string following the post-build fix convention.
     """
     resolved_root = site_dir.resolve()
+    head_payload = f"\n{THEME_MARKER}\n{FOUC_SCRIPT}\n{THEME_CSS}\n"
     changed = 0
     skipped = 0
 
@@ -372,63 +376,29 @@ def fix_add_themes(site_dir: Path) -> str:
             continue
 
         # Must have <head> and </body> to inject into.
-        if "<head" not in text.lower() or "</body>" not in text.lower():
+        text_lower = text.lower()
+        if "<head" not in text_lower or "</body>" not in text_lower:
             continue
 
-        new_text = text
+        # 1. Inject marker + FOUC script + theme CSS in <head>.
+        new_text = _HEAD_OPEN_RE.sub(lambda m: m.group(1) + head_payload, text, count=1)
 
-        # 1. Inject marker + optional fonts + FOUC script + theme CSS in <head>.
-        head_parts = [THEME_MARKER]
-        if WEB_FONTS_LINK:
-            head_parts.append(WEB_FONTS_LINK)
-        head_parts.extend([FOUC_SCRIPT, THEME_CSS])
-        head_payload = "\n" + "\n".join(head_parts) + "\n"
-        new_text = re.sub(
-            r"(<head[^>]*>)",
-            lambda m: m.group(1) + head_payload,
-            new_text,
-            count=1,
-            flags=re.IGNORECASE,
+        # 2. Inject theme chooser into the navigation area (or right after <body>).
+        new_text, placed = _NAV_CLOSE_RE.subn(
+            lambda m: THEME_CHOOSER + m.group(1), new_text, count=1
         )
-
-        # 2. Inject theme chooser into the navigation area.
-        chooser_placed = False
-        if re.search(r"</nav>", new_text, re.IGNORECASE):
-            new_text = re.sub(
-                r"(</nav>)",
-                lambda m: THEME_CHOOSER + m.group(1),
-                new_text,
-                count=1,
-                flags=re.IGNORECASE,
+        if not placed:
+            new_text, placed = _HEADER_CLOSE_RE.subn(
+                lambda m: THEME_CHOOSER + m.group(1), new_text, count=1
             )
-            chooser_placed = True
-        elif re.search(r"</header>", new_text, re.IGNORECASE):
-            new_text = re.sub(
-                r"(</header>)",
-                lambda m: THEME_CHOOSER + m.group(1),
-                new_text,
-                count=1,
-                flags=re.IGNORECASE,
-            )
-            chooser_placed = True
-
-        if not chooser_placed:
-            # No nav or header element -- place chooser right after <body>.
-            new_text = re.sub(
-                r"(<body[^>]*>)",
-                lambda m: m.group(1) + "\n" + THEME_CHOOSER,
-                new_text,
-                count=1,
-                flags=re.IGNORECASE,
+        if not placed:
+            new_text = _BODY_OPEN_RE.sub(
+                lambda m: m.group(1) + "\n" + THEME_CHOOSER, new_text, count=1
             )
 
         # 3. Inject theme switching script before </body>.
-        new_text = re.sub(
-            r"(</body>)",
-            lambda m: THEME_SCRIPT + "\n" + m.group(1),
-            new_text,
-            count=1,
-            flags=re.IGNORECASE,
+        new_text = _BODY_CLOSE_RE.sub(
+            lambda m: THEME_SCRIPT + "\n" + m.group(1), new_text, count=1
         )
 
         if new_text != text:

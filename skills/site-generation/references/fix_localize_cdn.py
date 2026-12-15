@@ -127,6 +127,16 @@ def _url_to_vendor_path(url: str) -> str:
     return f"vendor/{domain}/{path}"
 
 
+def _stream_limited(resp, dst_fh, max_bytes: int) -> None:
+    """Copy bytes from *resp* into *dst_fh*, raising OSError if *max_bytes* is exceeded."""
+    total = 0
+    while chunk := resp.read(_CHUNK_SIZE):
+        total += len(chunk)
+        if total > max_bytes:
+            raise OSError(f"Response exceeded {max_bytes} bytes limit")
+        dst_fh.write(chunk)
+
+
 def _download(url: str, dest: Path) -> bool:
     """Download *url* to *dest* atomically with redirect & size guards."""
     if not _is_cdn_url(url):
@@ -153,17 +163,7 @@ def _download(url: str, dest: Path) -> bool:
                 dir=dest.parent, prefix=f".{dest.name}.", suffix=".tmp", delete=False
             ) as tmp:
                 tmp_path = Path(tmp.name)
-                total = 0
-                while True:
-                    chunk = resp.read(_CHUNK_SIZE)
-                    if not chunk:
-                        break
-                    total += len(chunk)
-                    if total > MAX_DOWNLOAD_BYTES:
-                        raise OSError(
-                            f"Response exceeded {MAX_DOWNLOAD_BYTES} bytes limit"
-                        )
-                    tmp.write(chunk)
+                _stream_limited(resp, tmp, MAX_DOWNLOAD_BYTES)
         os.replace(tmp_path, dest)
         tmp_path = None
     except (urllib.error.URLError, OSError, TimeoutError) as exc:
@@ -176,10 +176,20 @@ def _download(url: str, dest: Path) -> bool:
 
 def _relative_path(from_file: Path, to_file: Path) -> str:
     """Compute a POSIX relative URL path from *from_file* to *to_file*."""
-    try:
-        return to_file.relative_to(from_file.parent).as_posix()
-    except ValueError:
-        return os.path.relpath(to_file, from_file.parent).replace("\\", "/")
+    return os.path.relpath(to_file, from_file.parent).replace("\\", "/")
+
+
+def _resolve_vendor_dest(
+    url: str, site_dir: Path, resolved_root: Path
+) -> tuple[str, Path] | None:
+    """Map *url* to ``(rel_vendor, dest)`` if non-symlink and confined within *resolved_root*."""
+    rel_vendor = _url_to_vendor_path(url)
+    dest = site_dir / rel_vendor
+    if dest.is_symlink():
+        return None
+    if not dest.resolve().is_relative_to(resolved_root):
+        return None
+    return rel_vendor, dest
 
 
 # ---------------------------------------------------------------------------
@@ -209,12 +219,15 @@ def _localize_css_urls(
     css_vendor_path: Path,
     site_dir: Path,
     manifest: dict[str, str],
+    *,
+    resolved_root: Path | None = None,
 ) -> str:
     """Download resources referenced by ``url()`` in CSS and rewrite paths.
 
     Handles transitive references such as ``.woff2`` files loaded by
     Web Fonts CSS.
     """
+    root = resolved_root if resolved_root is not None else site_dir.resolve()
 
     def _replace_url(m: re.Match) -> str:
         quote = m.group(1)
@@ -222,15 +235,12 @@ def _localize_css_urls(
         if not _is_cdn_url(url):
             return m.group(0)
 
-        rel_vendor = _url_to_vendor_path(url)
-        dest = site_dir / rel_vendor
-        # Verify the destination stays within site_dir.
-        resolved_dest = dest.resolve()
-        if not resolved_dest.is_relative_to(site_dir.resolve()):
-            return m.group(0)  # skip -- path escapes site_dir
+        resolved_pair = _resolve_vendor_dest(url, site_dir, root)
+        if resolved_pair is None:
+            return m.group(0)  # skip -- symlink or path escapes site_dir
+        rel_vendor, dest = resolved_pair
         if _download(url, dest):
             manifest[url] = rel_vendor
-            # Relative path from the CSS file to the downloaded resource.
             local_rel = _relative_path(css_vendor_path, dest)
             return f"url({quote}{local_rel}{quote})"
         # Download failed -- leave the original URL so the page still works
@@ -259,55 +269,57 @@ def _localize_html(
     html_file: Path,
     site_dir: Path,
     manifest: dict[str, str],
+    *,
+    resolved_root: Path | None = None,
+    processed_css: set[Path] | None = None,
+    cdn_seen: list[bool] | None = None,
 ) -> int:
     """Localize CDN references in a single HTML file.
 
     Returns the number of references rewritten.
     """
+    root = resolved_root if resolved_root is not None else site_dir.resolve()
     text = html_file.read_text(encoding="utf-8")
     rewritten = 0
 
-    def _make_rewriter(*, is_script: bool):
-        def _rewrite_tag(m: re.Match) -> str:
+    for pattern, is_script in ((_LINK_RE, False), (_SCRIPT_RE, True)):
+        def _rewrite_tag(m: re.Match, _is_script: bool = is_script) -> str:
             nonlocal rewritten
-            prefix = m.group(1)
-            url = m.group(2)
-            suffix = m.group(3)
-
+            prefix, url, suffix = m.group(1), m.group(2), m.group(3)
             if not _is_cdn_url(url):
                 return m.group(0)
+            if cdn_seen is not None:
+                cdn_seen[0] = True
 
-            rel_vendor = _url_to_vendor_path(url)
-            dest = site_dir / rel_vendor
-            # Verify the destination stays within site_dir and is not a symlink.
-            if dest.is_symlink():
-                return m.group(0)
-            resolved_dest = dest.resolve()
-            if not resolved_dest.is_relative_to(site_dir.resolve()):
-                return m.group(0)  # skip -- path escapes site_dir
+            resolved_pair = _resolve_vendor_dest(url, site_dir, root)
+            if resolved_pair is None:
+                return m.group(0)  # skip -- symlink or path escapes site_dir
+            rel_vendor, dest = resolved_pair
             if not _download(url, dest):
                 return m.group(0)  # keep original on failure
 
             manifest[url] = rel_vendor
 
-            # Only rewrite transitive url() references inside actual CSS stylesheets.
-            if _is_css_asset(url, dest, is_script=is_script):
-                try:
-                    css_text = dest.read_text(encoding="utf-8")
-                    new_css = _localize_css_urls(css_text, dest, site_dir, manifest)
-                    if new_css != css_text:
-                        dest.write_text(new_css, encoding="utf-8")
-                except (UnicodeDecodeError, OSError) as exc:
-                    print(f"  WARNING: could not process CSS in {dest}: {exc}")
+            # Rewrite transitive url() references inside actual CSS stylesheets once per run.
+            if _is_css_asset(url, dest, is_script=_is_script):
+                if processed_css is None or dest not in processed_css:
+                    try:
+                        css_text = dest.read_text(encoding="utf-8")
+                        new_css = _localize_css_urls(
+                            css_text, dest, site_dir, manifest, resolved_root=root
+                        )
+                        if new_css != css_text:
+                            dest.write_text(new_css, encoding="utf-8")
+                        if processed_css is not None:
+                            processed_css.add(dest)
+                    except (UnicodeDecodeError, OSError) as exc:
+                        print(f"  WARNING: could not process CSS in {dest}: {exc}")
 
             local_rel = _relative_path(html_file, dest)
             rewritten += 1
             return f"{prefix}{local_rel}{suffix}"
 
-        return _rewrite_tag
-
-    text = _LINK_RE.sub(_make_rewriter(is_script=False), text)
-    text = _SCRIPT_RE.sub(_make_rewriter(is_script=True), text)
+        text = pattern.sub(_rewrite_tag, text)
 
     if rewritten > 0:
         html_file.write_text(text, encoding="utf-8")
@@ -348,30 +360,25 @@ def fix_localize_cdn(site_dir: Path) -> str:
     if not html_files:
         return "skipped -- no HTML files found"
 
-    # Detection guard: check whether any CDN references exist.
-    has_cdn = False
-    for html_file in html_files:
-        text = html_file.read_text(encoding="utf-8")
-        for pattern in (_LINK_RE, _SCRIPT_RE):
-            for m in pattern.finditer(text):
-                if _is_cdn_url(m.group(2)):
-                    has_cdn = True
-                    break
-            if has_cdn:
-                break
-        if has_cdn:
-            break
-
-    if not has_cdn:
-        return "skipped -- no CDN references found"
-
+    cdn_seen = [False]
+    processed_css: set[Path] = set()
     total_rewritten = 0
     files_changed = 0
     for html_file in html_files:
-        count = _localize_html(html_file, site_dir, manifest)
+        count = _localize_html(
+            html_file,
+            site_dir,
+            manifest,
+            resolved_root=resolved_root,
+            processed_css=processed_css,
+            cdn_seen=cdn_seen,
+        )
         if count > 0:
             total_rewritten += count
             files_changed += 1
+
+    if not cdn_seen[0]:
+        return "skipped -- no CDN references found"
 
     # Write manifest (refuse to follow symlinks or escape site_dir).
     manifest_path.parent.mkdir(parents=True, exist_ok=True)

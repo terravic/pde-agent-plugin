@@ -41,6 +41,16 @@ import time
 from pathlib import Path
 from typing import Any
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None  # type: ignore[assignment]
+
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover
+    msvcrt = None  # type: ignore[assignment]
+
 import click
 
 from ..common import (
@@ -963,45 +973,33 @@ def _resolve_lock_path() -> Path:
 
 def _try_lock_nonblocking(fd: int) -> bool:
     """Attempt a non-blocking exclusive file lock across POSIX and Windows."""
-    try:
-        import fcntl
-
+    if fcntl is not None:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return True
         except OSError:
             return False
-    except ImportError:
-        pass
-    try:
-        import msvcrt
-
+    if msvcrt is not None:
         try:
             os.lseek(fd, 0, os.SEEK_SET)
             msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
             return True
         except OSError:
             return False
-    except ImportError:
-        return True
+    return True
 
 
 def _unlock_fd(fd: int) -> None:
     """Release an exclusive file lock acquired by :func:`_try_lock_nonblocking`."""
-    try:
-        import fcntl
-
+    if fcntl is not None:
         fcntl.flock(fd, fcntl.LOCK_UN)
         return
-    except ImportError:
-        pass
-    try:
-        import msvcrt
-
-        os.lseek(fd, 0, os.SEEK_SET)
-        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-    except (ImportError, OSError):
-        pass
+    if msvcrt is not None:
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
 
 
 def _acquire_lock_bounded(fd: int, deadline_mono: float) -> None:

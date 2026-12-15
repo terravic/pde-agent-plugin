@@ -400,16 +400,18 @@ def _check_env_partition(report: Report, state: AppState) -> None:
             truncated = True
             break
         scanned += 1
-        try:
-            if not is_safe_to_open(path):
-                raise OSError(f"refusing symlink sidecar: {path}")
-            parsed = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(parsed, dict) or not isinstance(parsed.get("env_version"), str):
-                raise TypeError("sidecar must be a JSON object with string env_version")
-            recorded = parsed["env_version"]
-        except (OSError, ValueError, KeyError, TypeError):
+        if not is_safe_to_open(path):
             unreadable.append(path.name)
             continue
+        try:
+            parsed = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            unreadable.append(path.name)
+            continue
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("env_version"), str):
+            unreadable.append(path.name)
+            continue
+        recorded = parsed["env_version"]
         counts[recorded] = counts.get(recorded, 0) + 1
 
     if unreadable:
@@ -579,9 +581,13 @@ def _resolve_hypex_schema_dir(binary_path: str) -> tuple[Path | None, str | None
     candidates = [
         env.tools_home() / "vendor" / "hypex" / "hypothesis-explorer" / "schemas",
         bin_resolved.parent.parent / "share" / "hypex" / "schemas",
-        bin_resolved.parent.parent.parent.parent / "vendor" / "hypex" / "hypothesis-explorer" / "schemas",
-        Path("hypothesis-explorer/schemas"),
     ]
+    # Arch-specific binaries live under tools/bin/arch/<os-arch>/hypex (4 levels below tools/).
+    if len(bin_resolved.parents) > 3:
+        candidates.append(
+            bin_resolved.parents[3] / "vendor" / "hypex" / "hypothesis-explorer" / "schemas"
+        )
+    candidates.append(Path("hypothesis-explorer/schemas"))
     for cand in candidates:
         if (cand / "hypothesis.schema.json").is_file():
             return cand, None
@@ -744,8 +750,42 @@ def _check_binaries(report: Report) -> None:
             report.add(f"binary {binary}", OK, path)
 
 
-def _check_credentials(report: Report) -> None:
+def _probe_cloud_adc(
+    cache: list[tuple[str, Any, Any]] | None = None,
+) -> tuple[str, Any, Any]:
+    """Probe Cloud ADC once per invocation cache. Returns ``(status, value, project)``."""
+    if cache:
+        return cache[0]
+    try:
+        cloud_auth = importlib.import_module("cloud_auth")  # lazy import
+        credentials, project = cloud_auth.default()
+        result: tuple[str, Any, Any] = ("ok", credentials, project)
+    except ImportError:
+        result = ("missing_sdk", None, None)
+    except Exception as exc:
+        result = ("error", exc, None)
+    if cache is not None:
+        cache.append(result)
+    return result
+
+
+def _explicit_cloud_cred_state() -> tuple[str, bool] | None:
+    """Return ``(raw_env, is_valid)`` when CLOUD_APPLICATION_CREDENTIALS is set, else None."""
+    cloud_cred_env = (os.environ.get("CLOUD_APPLICATION_CREDENTIALS") or "").strip()
+    if not cloud_cred_env:
+        return None
+    cred_path = Path(cloud_cred_env).expanduser()
+    return cloud_cred_env, (cred_path.is_file() and is_safe_to_open(cred_path))
+
+
+def _check_credentials(
+    report: Report,
+    *,
+    _adc_cache: list[tuple[str, Any, Any]] | None = None,
+) -> None:
     """Check credentials. Cloud: try ADC resolution. Others: env-var presence."""
+    adc_cache = _adc_cache if _adc_cache is not None else []
+
     # --- ALPHAGENOME_API_KEY: env var, then ADC fallback ---
     if os.environ.get("ALPHAGENOME_API_KEY"):
         report.add("credential ALPHAGENOME_API_KEY", OK, "present (API key)")
@@ -753,16 +793,14 @@ def _check_credentials(report: Report) -> None:
         # No API key -- try ADC resolution (same pattern as cloud credential
         # check below).  dedicated backend authenticates via ADC, so the key
         # is not required when ADC resolves.
-        try:
-            cloud_auth = importlib.import_module("cloud_auth")  # lazy import
-
-            cloud_auth.default()
+        status, _val, _proj = _probe_cloud_adc(adc_cache)
+        if status == "ok":
             report.add(
                 "credential ALPHAGENOME_API_KEY",
                 OK,
                 "not set, but Cloud ADC resolves (dedicated backend)",
             )
-        except ImportError:
+        elif status == "missing_sdk":
             report.add(
                 "credential ALPHAGENOME_API_KEY",
                 WARN,
@@ -772,7 +810,7 @@ def _check_credentials(report: Report) -> None:
                 "cloud-auth-sdk and configure ADC for the dedicated backend",
                 kind=CAPABILITY,
             )
-        except Exception:
+        else:
             report.add(
                 "credential ALPHAGENOME_API_KEY",
                 WARN,
@@ -802,10 +840,10 @@ def _check_credentials(report: Report) -> None:
         )
 
     # --- Cloud credentials: verify explicit file exists before ADC fallback ---
-    cloud_cred_env = (os.environ.get("CLOUD_APPLICATION_CREDENTIALS") or "").strip()
-    if cloud_cred_env:
-        cred_path = Path(cloud_cred_env).expanduser()
-        if cred_path.is_file() and is_safe_to_open(cred_path):
+    explicit_cloud = _explicit_cloud_cred_state()
+    if explicit_cloud is not None:
+        cloud_cred_env, is_valid = explicit_cloud
+        if is_valid:
             report.add(
                 "credential CLOUD",
                 OK,
@@ -821,18 +859,16 @@ def _check_credentials(report: Report) -> None:
             )
         return
 
-    try:
-        cloud_auth = importlib.import_module("cloud_auth")  # lazy import
-
-        credentials, project = cloud_auth.default()
-        cred_type = type(credentials).__name__
+    status, val, project = _probe_cloud_adc(adc_cache)
+    if status == "ok":
+        cred_type = type(val).__name__
         report.add(
             "credential CLOUD",
             OK,
             f"ADC resolved via {cred_type}"
             + (f" (project: {project})" if project else ""),
         )
-    except ImportError:
+    elif status == "missing_sdk":
         report.add(
             "credential CLOUD",
             WARN,
@@ -841,11 +877,11 @@ def _check_credentials(report: Report) -> None:
             "install cloud-auth-sdk or set CLOUD_APPLICATION_CREDENTIALS",
             kind=CAPABILITY,
         )
-    except Exception as exc:
+    else:
         report.add(
             "credential CLOUD",
             WARN,
-            f"CLOUD_APPLICATION_CREDENTIALS not set and ADC resolution failed: {exc}",
+            f"CLOUD_APPLICATION_CREDENTIALS not set and ADC resolution failed: {val}",
             "set CLOUD_APPLICATION_CREDENTIALS or configure ADC "
             "(cloud-auth auth application-default login, workload identity, etc.)",
             kind=CAPABILITY,
@@ -925,10 +961,6 @@ def _doctor_http_timeout() -> float:
     return val
 
 
-def _is_forced_offline() -> bool:
-    return http.is_offline()
-
-
 def _check_gwas_catalog(report: Report) -> bool:
     """Probe the GWAS Catalog REST API base URL for reachability.
 
@@ -936,7 +968,7 @@ def _check_gwas_catalog(report: Report) -> bool:
     False if the connection failed or timed out.
     """
     api_url = "https://www.ebi.ac.uk/gwas/rest/api"
-    if _is_forced_offline():
+    if http.is_offline():
         report.add(
             "gwas catalog api",
             WARN,
@@ -1015,7 +1047,7 @@ def _check_gwas_catalog(report: Report) -> bool:
 def _check_disignatlas(report: Report) -> bool:
     """Probe the DisigNAtlas landing page for reachability."""
     url = "https://www.inbirg.com/disignatlas/"
-    if _is_forced_offline():
+    if http.is_offline():
         report.add(
             "disignatlas endpoint",
             WARN,
@@ -1090,7 +1122,7 @@ def _check_disignatlas(report: Report) -> bool:
 def _check_askcos(report: Report) -> bool:
     """Probe the ASKCOS retrosynthesis API for reachability."""
     url = "https://askcos.mit.edu/api/frontend-config/get-all-config"
-    if _is_forced_offline():
+    if http.is_offline():
         report.add(
             "askcos api",
             WARN,
@@ -1166,7 +1198,7 @@ def _check_external_scientific_apis(
     prior_probes: list[bool],
 ) -> bool:
     """Summarize whether outbound scientific APIs are reachable from this sandbox."""
-    if _is_forced_offline():
+    if http.is_offline():
         report.add(
             "external scientific apis",
             WARN,
@@ -1481,7 +1513,10 @@ def _check_phase_two_contract(report: Report) -> None:
 #: distinguishable from one made with full tooling -- no prose required.
 
 
-def get_capability_snapshot() -> dict[str, str]:
+def get_capability_snapshot(
+    *,
+    _adc_cache: list[tuple[str, Any, Any]] | None = None,
+) -> dict[str, str]:
     """Return a dict mapping capability names to status strings.
 
     Status is one of ``"available"``, ``"unavailable"``, or
@@ -1493,6 +1528,7 @@ def get_capability_snapshot() -> dict[str, str]:
     can be stamped into sidecars and analysis records.
     """
     snapshot: dict[str, str] = {}
+    adc_cache = _adc_cache if _adc_cache is not None else []
 
     # --- Provisioned binaries ---
     for binary, (_purpose, _remedy) in _PROVISIONED_BINARIES.items():
@@ -1537,31 +1573,18 @@ def get_capability_snapshot() -> dict[str, str]:
     if os.environ.get("ALPHAGENOME_API_KEY"):
         snapshot["alphagenome_credential"] = "available"
     else:
-        try:
-            cloud_auth = importlib.import_module("cloud_auth")
-
-            cloud_auth.default()
-            snapshot["alphagenome_credential"] = "available"
-        except Exception:
-            snapshot["alphagenome_credential"] = "unavailable"
+        snapshot["alphagenome_credential"] = (
+            "available" if _probe_cloud_adc(adc_cache)[0] == "ok" else "unavailable"
+        )
 
     # --- Cloud ---
-    cloud_cred_env = (os.environ.get("CLOUD_APPLICATION_CREDENTIALS") or "").strip()
-    if cloud_cred_env:
-        cred_path = Path(cloud_cred_env).expanduser()
-        snapshot["cloud_credential"] = (
-            "available"
-            if (cred_path.is_file() and is_safe_to_open(cred_path))
-            else "unavailable"
-        )
+    explicit_cloud = _explicit_cloud_cred_state()
+    if explicit_cloud is not None:
+        snapshot["cloud_credential"] = "available" if explicit_cloud[1] else "unavailable"
     else:
-        try:
-            cloud_auth = importlib.import_module("cloud_auth")
-
-            cloud_auth.default()
-            snapshot["cloud_credential"] = "available"
-        except Exception:
-            snapshot["cloud_credential"] = "unavailable"
+        snapshot["cloud_credential"] = (
+            "available" if _probe_cloud_adc(adc_cache)[0] == "ok" else "unavailable"
+        )
 
     return snapshot
 
@@ -1690,6 +1713,7 @@ def doctor(state: AppState, as_json: bool, strict: bool) -> None:
     """
     _BINARY_HELP_CACHE.clear()
     _doctor_http_timeout()  # Validate PKDE_DOCTOR_HTTP_TIMEOUT at the boundary.
+    adc_cache: list[tuple[str, Any, Any]] = []
     report = Report()
     _check_python(report)
     _check_toolchain_integrity(report)
@@ -1700,7 +1724,7 @@ def doctor(state: AppState, as_json: bool, strict: bool) -> None:
     _check_env_partition(report, state)
     _check_packages(report)
     _check_binaries(report)
-    _check_credentials(report)
+    _check_credentials(report, _adc_cache=adc_cache)
     _check_thresholds(report)
     _check_pacing(report)
 
@@ -1749,7 +1773,7 @@ def doctor(state: AppState, as_json: bool, strict: bool) -> None:
                     "execution_mode": execution_mode,
                     "network_reachable": network_reachable,
                     "checks": [c.__dict__ for c in report.checks],
-                    "capability_snapshot": get_capability_snapshot(),
+                    "capability_snapshot": get_capability_snapshot(_adc_cache=adc_cache),
                 },
                 indent=2,
             )

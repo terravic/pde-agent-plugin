@@ -30,6 +30,7 @@ for real-time live updates.
 
 from __future__ import annotations
 
+import hashlib
 import html as html_mod
 import json
 import os
@@ -177,18 +178,18 @@ def _sanitize_dashboard_html(rendered_html: str) -> str:
 from ..common import (
     AppState,
     PkDEGroup,
+    TOOL_ROLE_MAP,
     emitter,
     output_options,
     pass_state,
 )
 from ..core import controlstore, provenance
-from ..core.context import ARTIFACT_DIRS, init_project, normalize_artifact_class
+from ..core.context import init_project, normalize_artifact_class
 from ..core.controlstore import normalize_deliverables
 from ..core.env import CLI_VERSION, env_version as _resolve_env_version
 from ..core.errors import ProjectRootError, UsageError
 from ..core.paths import confine_path, is_safe_to_open
 from .validate import (
-    _CLAIMED_VALUE_RE,
     _RELAY_LABEL_RE,
     _SOURCE_TABLE_TAG_RE,
     _SOURCE_TAG_RE,
@@ -266,46 +267,8 @@ ROLE_CATEGORY_MAP: dict[str, str] = {
 }
 
 TOOL_TO_ROLE_FALLBACK: dict[str, str] = {
-    "genetics": "computational-biologist",
-    "gwas": "computational-biologist",
-    "alphagenome": "computational-biologist",
-    "expression": "computational-biologist",
-    "gtex": "computational-biologist",
-    "cellxgene": "computational-biologist",
-    "geo": "computational-biologist",
-    "allen": "computational-biologist",
-    "phenotype": "computational-biologist",
-    "pathway": "computational-biologist",
-    "alphafold": "structural-biologist",
-    "structure": "structural-biologist",
-    "pocket": "structural-biologist",
-    "ppi": "structural-biologist",
-    "conservation": "structural-biologist",
-    "homology": "structural-biologist",
-    "compound": "medicinal-chemist",
-    "analog": "medicinal-chemist",
-    "similar": "medicinal-chemist",
-    "mmp": "medicinal-chemist",
-    "mpo": "medicinal-chemist",
-    "retro": "medicinal-chemist",
-    "pubchem": "medicinal-chemist",
-    "docking": "computational-chemist",
-    "screen": "computational-chemist",
-    "structure-screen": "computational-chemist",
-    "admet": "admet-dmpk-scientist",
-    "pk": "admet-dmpk-scientist",
-    "assay": "experimental-biologist",
-    "selectivity": "experimental-biologist",
-    "tox": "preclinical-toxicologist",
-    "faers": "regulatory-scientist",
-    "trials": "regulatory-scientist",
-    "patent": "regulatory-scientist",
-    "differentiation": "regulatory-scientist",
-    "manufacturing": "regulatory-scientist",
+    **TOOL_ROLE_MAP,
     "dossier": "regulatory-scientist",
-    "coscientist": "hypex-supervisor",
-    "hypex": "hypex-supervisor",
-    "hypothesis": "science-program-lead",
     "triage": "science-program-lead",
 }
 
@@ -2477,11 +2440,8 @@ def _is_same_origin(origin_header: str, host_header: str | None) -> bool:
     return origin_host in loopback
 
 
-def _is_pkde_dashboard_pid(pid: int) -> bool:
-    """Verify that *pid* refers to a running `pkde.cli ... dashboard serve` process."""
-    if pid <= 1:
-        return False
-    cmdline_text = ""
+def _read_process_cmdline(pid: int) -> str | None:
+    """Return the full command line for *pid*, or None if unavailable."""
     if os.name == "nt":
         for cmd in (
             [
@@ -2501,80 +2461,125 @@ def _is_pkde_dashboard_pid(pid: int) -> bool:
                     timeout=2.0,
                     check=False,
                 )
-                if res.returncode == 0 and res.stdout.strip():
-                    cmdline_text = res.stdout.strip()
-                    break
             except Exception:
                 continue
-        if not cmdline_text:
-            return False
-    else:
-        proc_cmdline = Path(f"/proc/{pid}/cmdline")
-        if proc_cmdline.is_file():
-            try:
-                raw = proc_cmdline.read_bytes()
-                cmdline_text = " ".join(
-                    part.decode("utf-8", errors="ignore") for part in raw.split(b"\x00") if part
-                )
-            except OSError:
-                return False
-        else:
-            try:
-                res = subprocess.run(
-                    ["ps", "-p", str(pid), "-o", "args="],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    timeout=1.5,
-                    check=False,
-                )
-                if res.returncode != 0:
-                    return False
-                cmdline_text = res.stdout.strip()
-            except Exception:
-                return False
+            if res.returncode == 0 and res.stdout.strip():
+                return res.stdout.strip()
+        return None
+
+    proc_cmdline = Path(f"/proc/{pid}/cmdline")
+    if proc_cmdline.is_file():
+        try:
+            raw = proc_cmdline.read_bytes()
+        except OSError:
+            return None
+        return " ".join(
+            part.decode("utf-8", errors="ignore") for part in raw.split(b"\x00") if part
+        )
+
+    try:
+        res = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "args="],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=1.5,
+            check=False,
+        )
+    except Exception:
+        return None
+    return res.stdout.strip() if res.returncode == 0 else None
+
+
+def _is_pkde_dashboard_pid(pid: int) -> bool:
+    """Verify that *pid* refers to a running `pkde.cli ... dashboard serve` process."""
+    if pid <= 1:
+        return False
+    cmdline_text = _read_process_cmdline(pid)
+    if not cmdline_text:
+        return False
     return "pkde.cli" in cmdline_text and "dashboard" in cmdline_text and "serve" in cmdline_text
+
+
+def read_active_project_pointer(
+    repo_root: Path,
+    *,
+    pointer_path: Path | None = None,
+    allow_repo_root: bool = True,
+) -> Path | None:
+    """Read and confine `.pkde-workspace/active-project.json` inside *repo_root*."""
+    ptr = pointer_path if pointer_path is not None else repo_root / ".pkde-workspace" / "active-project.json"
+    if not ptr.is_file():
+        return None
+    try:
+        data = json.loads(ptr.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
+        raw_ptr = str(data.get("project_root", "")).strip()
+        if not raw_ptr or (not allow_repo_root and raw_ptr == "."):
+            return None
+        cand_path = Path(raw_ptr).expanduser()
+        cand = (
+            cand_path.resolve()
+            if cand_path.is_absolute()
+            else (repo_root / cand_path).resolve()
+        )
+        resolved_repo = repo_root.resolve()
+        if not allow_repo_root and cand == resolved_repo:
+            return None
+        if cand.is_relative_to(resolved_repo) and (cand / ".pkde").is_dir():
+            return cand
+    except Exception:
+        pass
+    return None
 
 
 def resolve_live_project_root(initial_root: Path) -> Path:
     """Resolve the active workspace root for the live HTTP/SSE server."""
     repo = _repo_root()
     if initial_root.is_relative_to(repo):
-        ptr = _active_project_pointer_path()
-        if ptr.is_file():
-            try:
-                data = json.loads(ptr.read_text(encoding="utf-8"))
-                if not isinstance(data, dict):
-                    return initial_root
-                raw_ptr = str(data.get("project_root", "")).strip()
-                if raw_ptr:
-                    cand_path = Path(raw_ptr).expanduser()
-                    cand = (
-                        cand_path.resolve()
-                        if cand_path.is_absolute()
-                        else (repo / cand_path).resolve()
-                    )
-                    if cand.is_relative_to(repo) and (cand / ".pkde").is_dir():
-                        return cand
-            except Exception:
-                pass
+        cand = read_active_project_pointer(
+            repo,
+            pointer_path=_active_project_pointer_path(),
+            allow_repo_root=True,
+        )
+        if cand is not None:
+            return cand
     return initial_root
+
+
+def _hash_tree_entries(root_dir: Path, base_prefix: str, digest: Any) -> None:
+    """Stream sorted file relative path, mtime_ns, and size into *digest* via os.scandir."""
+    try:
+        entries = sorted(os.scandir(root_dir), key=lambda e: e.name)
+    except OSError:
+        return
+    for entry in entries:
+        rel = f"{base_prefix}/{entry.name}" if base_prefix else entry.name
+        try:
+            if entry.is_dir(follow_symlinks=False):
+                _hash_tree_entries(Path(entry.path), rel, digest)
+            elif entry.is_file(follow_symlinks=False):
+                st = entry.stat(follow_symlinks=False)
+                digest.update(f"|{rel}:{st.st_mtime_ns}:{st.st_size}".encode("utf-8"))
+        except OSError:
+            continue
 
 
 def _compute_workspace_Quick_signature(project_root: Path) -> str:
     """Compute a fast mtime+size signature over `.pkde/`, `raw/`, `findings/`, and `retrospectives/`."""
-    parts: list[str] = [str(project_root)]
+    digest = hashlib.blake2b(str(project_root).encode("utf-8"), digest_size=16)
     for cfg_file in (
         project_root / ".pkde" / "program.yaml",
         project_root / "program.yaml",
         _active_project_pointer_path(),
     ):
-        if cfg_file.is_file():
-            try:
+        try:
+            if cfg_file.is_file():
                 st = cfg_file.stat()
-                parts.append(f"{cfg_file.name}:{st.st_mtime_ns}:{st.st_size}")
-            except OSError:
-                pass
+                digest.update(f"|{cfg_file.name}:{st.st_mtime_ns}:{st.st_size}".encode("utf-8"))
+        except OSError:
+            pass
     for sub in (
         ".pkde/control",
         "raw",
@@ -2588,16 +2593,9 @@ def _compute_workspace_Quick_signature(project_root: Path) -> str:
         "decisions",
     ):
         d = project_root / sub
-        if not d.is_dir():
-            continue
-        for p in sorted(d.rglob("*")):
-            if p.is_file():
-                try:
-                    st = p.stat()
-                    parts.append(f"{p.relative_to(project_root)}:{st.st_mtime_ns}:{st.st_size}")
-                except OSError:
-                    continue
-    return "|".join(parts)
+        if d.is_dir():
+            _hash_tree_entries(d, sub, digest)
+    return digest.hexdigest()
 
 
 def create_dashboard_http_handler(project_root: Path) -> type[BaseHTTPRequestHandler]:
@@ -2678,16 +2676,18 @@ def create_dashboard_http_handler(project_root: Path) -> type[BaseHTTPRequestHan
                     self.wfile.flush()
                     if parsed.query == "once=1":
                         return
-                    tick_count = 0
-                    while (
-                        not getattr(self.server, "_pkde_stopping", False)
-                        and not getattr(self.server, "_BaseServer__shutdown_request", False)
-                    ):
-                        time.sleep(0.5)
-                        if (
+                    def _is_stopping() -> bool:
+                        # Check both our explicit shutdown latch and BaseServer's internal
+                        # shutdown flag so server.shutdown() in tests exits the SSE loop cleanly.
+                        return bool(
                             getattr(self.server, "_pkde_stopping", False)
                             or getattr(self.server, "_BaseServer__shutdown_request", False)
-                        ):
+                        )
+
+                    tick_count = 0
+                    while not _is_stopping():
+                        time.sleep(0.5)
+                        if _is_stopping():
                             break
                         tick_count += 1
                         root = resolve_live_project_root(initial_root)
@@ -2936,11 +2936,12 @@ def log_agent_message(
         init_project(root)
     actual_sender = str(sender or from_agent or "science-program-lead")
     actual_recipient = str(recipient or to_agent or "research-operations-controller")
-    payload_detail = (
-        dict(detail)
-        if isinstance(detail, dict)
-        else ({"value": detail} if detail is not None else {})
-    )
+    if isinstance(detail, dict):
+        payload_detail = dict(detail)
+    elif detail is not None:
+        payload_detail = {"value": detail}
+    else:
+        payload_detail = {}
     payload_detail["recipient"] = actual_recipient
     payload_detail["summary"] = summary
     if work_order_id:
@@ -3136,11 +3137,11 @@ def build_cmd(
 
 def _resolve_dashboard_root(state: AppState) -> Path:
     """Resolve dashboard project root; fail closed on explicit invalid --project/$PKDE_PROJECT."""
-    if state.project_override is not None or os.environ.get("PKDE_PROJECT"):
-        return state.project().root
     try:
         return state.project().root
     except ProjectRootError:
+        if state.project_override is not None or os.environ.get("PKDE_PROJECT"):
+            raise
         return (_repo_root() / ".pkde-workspace").resolve()
 
 
@@ -3280,13 +3281,10 @@ def message_cmd(
     """Append an inter-agent communication message to the live telemetry stream."""
     emit = emitter(as_json, quiet)
     project = state.project()
-    parsed_detail: dict[str, Any] | None = None
+    parsed_detail: Any = None
     if detail:
         try:
-            loaded_detail = json.loads(detail)
-            parsed_detail = (
-                loaded_detail if isinstance(loaded_detail, dict) else {"value": loaded_detail}
-            )
+            parsed_detail = json.loads(detail)
         except Exception:
             parsed_detail = {"raw": detail}
     ev = log_agent_message(

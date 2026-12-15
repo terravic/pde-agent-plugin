@@ -143,11 +143,13 @@ def _snippet(text: str, pos: int, context: int = 60) -> str:
 def scan_file(html_file: Path) -> list[Finding]:
     """Scan a single HTML file for infrastructure-detail patterns."""
     text = html_file.read_text(encoding="utf-8", errors="replace")
-    code_ranges = _code_block_ranges(text)
+    code_ranges: list[tuple[int, int]] | None = None
     findings: list[Finding] = []
 
     for pattern_name, regex in INFRA_PATTERNS:
         for match in regex.finditer(text):
+            if code_ranges is None:
+                code_ranges = _code_block_ranges(text)
             findings.append(
                 Finding(
                     file=html_file,

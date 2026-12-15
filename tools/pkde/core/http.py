@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse, urlsplit, urlunsplit
 
+from .env import env_flag
 from .errors import (
     DependencyError,
     EndpointError,
@@ -60,7 +61,7 @@ _RETRY_STATUS = {429, 500, 502, 503, 504}
 
 def is_offline() -> bool:
     """True when PKDE_OFFLINE explicitly disables outbound HTTP."""
-    return os.environ.get("PKDE_OFFLINE", "").strip().lower() in ("1", "true", "yes")
+    return env_flag("PKDE_OFFLINE")
 
 
 def _can_create_dir(path: Path) -> bool:
@@ -71,6 +72,30 @@ def _can_create_dir(path: Path) -> bool:
         if parent.exists():
             return parent.is_dir() and os.access(parent, os.W_OK)
     return False
+
+
+def _with_lock_support(path: Path, tier: str) -> tuple[Path, str, str | None]:
+    """Downgrade a disk-backed pace tier to ``"memory"`` when ``fcntl`` is absent."""
+    if fcntl is None:
+        return path, "memory", "fcntl flock is unavailable on this platform"
+    return path, tier, None
+
+
+def _probe_pace_dir(
+    path: Path, tier: str, *, create: bool
+) -> tuple[Path, str, str | None] | None:
+    """Probe (or lazily create) a non-explicit pace directory candidate."""
+    if create:
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return None
+        if not (path.is_dir() and is_safe_to_open(path)):
+            return None
+        return _with_lock_support(path, tier)
+    if _can_create_dir(path):
+        return _with_lock_support(path, tier)
+    return None
 
 
 def resolve_pace_state(*, create: bool = True) -> tuple[Path, str, str | None]:
@@ -95,12 +120,9 @@ def resolve_pace_state(*, create: bool = True) -> tuple[Path, str, str | None]:
                 return p, "invalid", f"PKDE_PACE_DIR cannot be created ({exc})"
             if not (p.is_dir() and is_safe_to_open(p) and os.access(p, os.W_OK)):
                 return p, "invalid", f"PKDE_PACE_DIR is not a writable directory: {p}"
-        else:
-            if not _can_create_dir(p):
-                return p, "invalid", f"PKDE_PACE_DIR is not a writable directory: {p}"
-        if fcntl is None:
-            return p, "memory", "fcntl flock is unavailable on this platform"
-        return p, "shared", None
+        elif not _can_create_dir(p):
+            return p, "invalid", f"PKDE_PACE_DIR is not a writable directory: {p}"
+        return _with_lock_support(p, "shared")
 
     # Tier 2: shared project volume (only when a .pkde project directory already exists;
     # never creates a stray .pkde/ directory in an arbitrary CWD such as a repo root).
@@ -114,46 +136,18 @@ def resolve_pace_state(*, create: bool = True) -> tuple[Path, str, str | None]:
         shared = Path(".pkde/scratchpad/pace")
 
     if shared is not None:
-        if create:
-            try:
-                shared.mkdir(parents=True, exist_ok=True)
-            except OSError:
-                pass
-            else:
-                if shared.is_dir() and is_safe_to_open(shared):
-                    if fcntl is None:
-                        return shared, "memory", "fcntl flock is unavailable on this platform"
-                    return shared, "shared", None
-        elif _can_create_dir(shared):
-            if fcntl is None:
-                return shared, "memory", "fcntl flock is unavailable on this platform"
-            return shared, "shared", None
+        probed = _probe_pace_dir(shared, "shared", create=create)
+        if probed is not None:
+            return probed
 
     # Tier 3: container-local (~/.cache/pkde/pace)
     local = Path.home() / ".cache" / "pkde" / "pace"
-    if create:
-        try:
-            local.mkdir(parents=True, exist_ok=True)
-        except OSError:
-            pass
-        else:
-            if local.is_dir() and is_safe_to_open(local):
-                if fcntl is None:
-                    return local, "memory", "fcntl flock is unavailable on this platform"
-                return local, "local", None
-    elif _can_create_dir(local):
-        if fcntl is None:
-            return local, "memory", "fcntl flock is unavailable on this platform"
-        return local, "local", None
+    probed = _probe_pace_dir(local, "local", create=create)
+    if probed is not None:
+        return probed
 
     # Tier 4: no disk pacing possible
     return local, "memory", None
-
-
-def _resolve_pace_dir() -> tuple[Path, str]:
-    """Compatibility helper returning ``(path, tier)``."""
-    path, tier, _ = resolve_pace_state(create=True)
-    return path, tier
 
 
 # In-process fallback when disk pacing is unavailable.
@@ -281,7 +275,7 @@ def _pace(url: str, qps: float) -> None:
         _pace_memory(host, interval)
         return
     try:
-        _pace_disk(pace_dir, host, interval, fail_closed=shared_required)
+        _pace_disk(pace_dir, host, interval)
     except OSError as exc:
         if shared_required:
             raise Refusal(
@@ -292,27 +286,13 @@ def _pace(url: str, qps: float) -> None:
         _pace_memory(host, interval)
 
 
-def _pace_disk(
-    pace_dir: Path,
-    host: str,
-    interval: float,
-    *,
-    fail_closed: bool = False,
-) -> None:
+def _pace_disk(pace_dir: Path, host: str, interval: float) -> None:
     """Disk-based pacing with flock for cross-invocation coordination."""
-    if fcntl is None:
-        if fail_closed:
-            raise OSError("fcntl flock is unavailable on this platform")
-        _pace_memory(host, interval)
-        return
     pace_file = pace_dir / host.replace(":", "_")
 
-    # Refuse to open symlinks -- fail closed in strict shared mode, else memory fallback.
+    # Refuse symlinks; _pace() decides whether to raise Refusal or fall back to memory.
     if not is_safe_to_open(pace_file):
-        if fail_closed:
-            raise OSError(f"refusing to open symlink pace file: {pace_file}")
-        _pace_memory(host, interval)
-        return
+        raise OSError(f"refusing to open symlink pace file: {pace_file}")
 
     # Open atomically with O_NOFOLLOW to prevent TOCTOU symlink attacks.
     # This collapses the symlink check and open into one kernel operation,

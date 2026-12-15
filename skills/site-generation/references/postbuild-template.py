@@ -77,8 +77,7 @@ def fix_tables(site_dir: Path) -> str:
         # --- detection guard ---
         # Look for pipe-delimited lines that are NOT inside a <table>.
         # A simple heuristic: lines starting with "| " outside <pre>/<code>.
-        pipe_lines = re.findall(r"^(?:<p>)?\|.+\|(?:</p>)?$", text, re.MULTILINE)
-        if not pipe_lines:
+        if not re.search(r"^(?:<p>)?\|.+\|(?:</p>)?$", text, re.MULTILINE):
             continue  # nothing to fix in this file
 
         # --- apply fix ---
@@ -142,26 +141,15 @@ def fix_md_links(site_dir: Path) -> str:
         re.IGNORECASE,
     )
 
+    def rewrite(m: re.Match) -> str:
+        prefix, quote, base, suffix = m.group(1), m.group(2), m.group(3), m.group(4)
+        if _is_external_href(base):
+            return m.group(0)
+        # Slice off the 3-char ".md" suffix matched case-insensitively by md_href.
+        return f"{prefix}{quote}{base[:-3]}.html{suffix}{quote}"
+
     for html_file in _iter_safe_html_files(site_dir):
         text = html_file.read_text(encoding="utf-8")
-
-        # --- detection guard ---
-        matches = md_href.findall(text)
-        internal = [
-            base
-            for _prefix, _quote, base, _suffix in matches
-            if not _is_external_href(base)
-        ]
-        if not internal:
-            continue
-
-        # --- apply fix ---
-        def rewrite(m: re.Match) -> str:
-            prefix, quote, base, suffix = m.group(1), m.group(2), m.group(3), m.group(4)
-            if _is_external_href(base):
-                return m.group(0)
-            return f"{prefix}{quote}{base[:-3]}.html{suffix}{quote}"
-
         new_text = md_href.sub(rewrite, text)
         if new_text != text:
             html_file.write_text(new_text, encoding="utf-8")
@@ -231,8 +219,4 @@ if __name__ == "__main__":
     if len(sys.argv) != 2:
         print("Usage: python3 postbuild.py <site-dir>")
         sys.exit(2)
-    site_path = Path(sys.argv[1])
-    if not site_path.is_dir():
-        print(f"error: {site_path} is not a directory")
-        sys.exit(2)
-    run(site_path)
+    run(Path(sys.argv[1]))

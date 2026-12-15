@@ -43,6 +43,52 @@ except ImportError:  # pragma: no cover
         def __init__(self, **kwargs: Any) -> None:
             self.__dict__.update(kwargs)
 
+    def _jsonrpc_error(msg_id: Any, code: int, message: str) -> dict[str, Any]:
+        return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": code, "message": message}}
+
+    def _jsonrpc_result(msg_id: Any, result: dict[str, Any]) -> dict[str, Any]:
+        return {"jsonrpc": "2.0", "id": msg_id, "result": result}
+
+    def _parse_param_types(annotation: Any) -> tuple[list[str], bool]:
+        parts = [part.strip() for part in str(annotation).split("|") if part.strip()]
+        nullable = "None" in parts
+        json_types: list[str] = []
+        for part in parts:
+            if part == "None":
+                continue
+            if part.startswith(("list", "List")):
+                t = "array"
+            elif part.startswith(("dict", "Dict")):
+                t = "object"
+            elif part.startswith("int"):
+                t = "integer"
+            elif part.startswith("bool"):
+                t = "boolean"
+            else:
+                t = "string"
+            if t not in json_types:
+                json_types.append(t)
+        return (json_types or ["string"]), nullable
+
+    def _serialize_annotations(annotations: Any) -> dict[str, Any]:
+        if hasattr(annotations, "model_dump"):
+            return annotations.model_dump(by_alias=True, exclude_none=True)
+        raw = annotations if isinstance(annotations, dict) else vars(annotations)
+        return {k: v for k, v in raw.items() if v is not None}
+
+    def _matches_json_type(val: Any, json_type: str) -> bool:
+        if json_type == "string":
+            return isinstance(val, str)
+        if json_type == "integer":
+            return isinstance(val, int) and not isinstance(val, bool)
+        if json_type == "boolean":
+            return isinstance(val, bool)
+        if json_type == "array":
+            return isinstance(val, list)
+        if json_type == "object":
+            return isinstance(val, dict)
+        return False
+
     class MCPServer:  # type: ignore[no-redef]
         """Zero-dependency stdlib JSON-RPC 2.0 stdio MCP server fallback."""
 
@@ -58,27 +104,9 @@ except ImportError:  # pragma: no cover
                 required: list[str] = []
                 nullable_keys: set[str] = set()
                 for p_name, param in sig.parameters.items():
-                    ann = str(param.annotation)
-                    parts = [part.strip() for part in ann.split("|") if part.strip()]
-                    if "None" in parts:
+                    json_types, nullable = _parse_param_types(param.annotation)
+                    if nullable:
                         nullable_keys.add(p_name)
-                    non_none = [part for part in parts if part != "None"]
-                    json_types: list[str] = []
-                    for part in non_none:
-                        if part.startswith(("list", "List")):
-                            t = "array"
-                        elif part.startswith(("dict", "Dict")):
-                            t = "object"
-                        elif part.startswith("int"):
-                            t = "integer"
-                        elif part.startswith("bool"):
-                            t = "boolean"
-                        else:
-                            t = "string"
-                        if t not in json_types:
-                            json_types.append(t)
-                    if not json_types:
-                        json_types = ["string"]
                     props[p_name] = {"type": json_types[0] if len(json_types) == 1 else json_types}
                     if param.default is inspect.Parameter.empty:
                         required.append(p_name)
@@ -92,12 +120,7 @@ except ImportError:  # pragma: no cover
                     },
                 }
                 if annotations is not None:
-                    if hasattr(annotations, "model_dump"):
-                        ann_dict = annotations.model_dump(by_alias=True, exclude_none=True)
-                    elif isinstance(annotations, dict):
-                        ann_dict = {k: v for k, v in annotations.items() if v is not None}
-                    else:
-                        ann_dict = {k: v for k, v in vars(annotations).items() if v is not None}
+                    ann_dict = _serialize_annotations(annotations)
                     if ann_dict:
                         schema["annotations"] = ann_dict
                 self._tools[fn.__name__] = (fn, schema, nullable_keys)
@@ -105,23 +128,80 @@ except ImportError:  # pragma: no cover
 
             return _decorator
 
+        def _validate_tool_args(
+            self,
+            t_args: dict[str, Any],
+            schema: dict[str, Any],
+            nullable_keys: set[str],
+        ) -> str | None:
+            input_schema = schema.get("inputSchema") or {}
+            allowed_props: dict[str, Any] = input_schema.get("properties") or {}
+            required_props: list[str] = input_schema.get("required") or []
+
+            unknown_keys = sorted(k for k in t_args if k not in allowed_props)
+            if unknown_keys:
+                return f"Invalid params: unexpected argument(s): {', '.join(unknown_keys)}"
+            missing_keys = [k for k in required_props if k not in t_args]
+            if missing_keys:
+                return f"Invalid params: missing required argument(s): {', '.join(missing_keys)}"
+
+            for arg_k, arg_v in t_args.items():
+                if arg_v is None:
+                    if arg_k in required_props or arg_k not in nullable_keys:
+                        return f"Invalid params: argument {arg_k!r} cannot be null"
+                    continue
+                expected_t = (allowed_props.get(arg_k) or {}).get("type")
+                if isinstance(expected_t, list):
+                    allowed_types = expected_t
+                elif expected_t is not None:
+                    allowed_types = [expected_t]
+                else:
+                    allowed_types = []
+                if allowed_types and not any(_matches_json_type(arg_v, t) for t in allowed_types):
+                    return f"Invalid params: argument {arg_k!r} must have type {expected_t}"
+            return None
+
+        def _handle_tool_call(self, msg_id: Any, params: dict[str, Any]) -> dict[str, Any]:
+            t_name = params.get("name", "")
+            if not isinstance(t_name, str) or not t_name:
+                return _jsonrpc_error(msg_id, -32602, "Invalid params: tool name must be a non-empty string")
+            t_args = params.get("arguments")
+            if t_args is None:
+                t_args = {}
+            if not isinstance(t_args, dict):
+                return _jsonrpc_error(msg_id, -32602, "Invalid params: arguments must be a JSON object")
+            if t_name not in self._tools:
+                return _jsonrpc_error(msg_id, -32601, f"Unknown tool: {t_name}")
+
+            fn, schema, nullable_keys = self._tools[t_name]
+            err_msg = self._validate_tool_args(t_args, schema, nullable_keys)
+            if err_msg is not None:
+                return _jsonrpc_error(msg_id, -32602, err_msg)
+
+            try:
+                res = fn(**t_args)
+                return _jsonrpc_result(
+                    msg_id,
+                    {"content": [{"type": "text", "text": json.dumps(res)}], "isError": False},
+                )
+            except Exception as exc:
+                return _jsonrpc_result(
+                    msg_id,
+                    {
+                        "content": [{"type": "text", "text": json.dumps({"ok": False, "error": str(exc)})}],
+                        "isError": True,
+                    },
+                )
+
         def handle_jsonrpc_message(self, msg: Any) -> dict[str, Any] | None:
             if not isinstance(msg, dict):
-                return {
-                    "jsonrpc": "2.0",
-                    "id": None,
-                    "error": {"code": -32600, "message": "Invalid Request: message must be a JSON object"},
-                }
+                return _jsonrpc_error(None, -32600, "Invalid Request: message must be a JSON object")
             msg_id = msg.get("id")
             method = msg.get("method")
             if not isinstance(method, str) or not method:
                 if msg_id is None:
                     return None
-                return {
-                    "jsonrpc": "2.0",
-                    "id": msg_id,
-                    "error": {"code": -32600, "message": "Invalid Request: method must be a non-empty string"},
-                }
+                return _jsonrpc_error(msg_id, -32600, "Invalid Request: method must be a non-empty string")
             if msg_id is None or method.startswith("notifications/"):
                 return None
             raw_params = msg.get("params")
@@ -130,136 +210,28 @@ except ImportError:  # pragma: no cover
             elif isinstance(raw_params, dict):
                 params = raw_params
             else:
-                return {
-                    "jsonrpc": "2.0",
-                    "id": msg_id,
-                    "error": {"code": -32602, "message": "Invalid params: params must be a JSON object"},
-                }
+                return _jsonrpc_error(msg_id, -32602, "Invalid params: params must be a JSON object")
+
             if method == "initialize":
-                return {
-                    "jsonrpc": "2.0",
-                    "id": msg_id,
-                    "result": {
+                return _jsonrpc_result(
+                    msg_id,
+                    {
                         "protocolVersion": params.get("protocolVersion", "2024-11-05"),
                         "capabilities": {"tools": {}},
                         "serverInfo": {"name": self.name, "version": "0.3.0"},
                         "instructions": self.instructions,
                     },
-                }
+                )
             if method == "ping":
-                return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
+                return _jsonrpc_result(msg_id, {})
             if method == "tools/list":
-                return {
-                    "jsonrpc": "2.0",
-                    "id": msg_id,
-                    "result": {"tools": [schema for _, schema, _ in self._tools.values()]},
-                }
+                return _jsonrpc_result(
+                    msg_id,
+                    {"tools": [schema for _, schema, _ in self._tools.values()]},
+                )
             if method == "tools/call":
-                t_name = params.get("name", "")
-                if not isinstance(t_name, str) or not t_name:
-                    return {
-                        "jsonrpc": "2.0",
-                        "id": msg_id,
-                        "error": {"code": -32602, "message": "Invalid params: tool name must be a non-empty string"},
-                    }
-                t_args = params.get("arguments")
-                if t_args is None:
-                    t_args = {}
-                if not isinstance(t_args, dict):
-                    return {
-                        "jsonrpc": "2.0",
-                        "id": msg_id,
-                        "error": {"code": -32602, "message": "Invalid params: arguments must be a JSON object"},
-                    }
-                if t_name not in self._tools:
-                    return {
-                        "jsonrpc": "2.0",
-                        "id": msg_id,
-                        "error": {"code": -32601, "message": f"Unknown tool: {t_name}"},
-                    }
-                fn, schema, nullable_keys = self._tools[t_name]
-                input_schema = schema.get("inputSchema") or {}
-                allowed_props: dict[str, Any] = input_schema.get("properties") or {}
-                required_props: list[str] = input_schema.get("required") or []
-                unknown_keys = sorted(k for k in t_args if k not in allowed_props)
-                if unknown_keys:
-                    return {
-                        "jsonrpc": "2.0",
-                        "id": msg_id,
-                        "error": {
-                            "code": -32602,
-                            "message": f"Invalid params: unexpected argument(s): {', '.join(unknown_keys)}",
-                        },
-                    }
-                missing_keys = [k for k in required_props if k not in t_args]
-                if missing_keys:
-                    return {
-                        "jsonrpc": "2.0",
-                        "id": msg_id,
-                        "error": {
-                            "code": -32602,
-                            "message": f"Invalid params: missing required argument(s): {', '.join(missing_keys)}",
-                        },
-                    }
-                for arg_k, arg_v in t_args.items():
-                    if arg_v is None:
-                        if arg_k in required_props or arg_k not in nullable_keys:
-                            return {
-                                "jsonrpc": "2.0",
-                                "id": msg_id,
-                                "error": {
-                                    "code": -32602,
-                                    "message": f"Invalid params: argument {arg_k!r} cannot be null",
-                                },
-                            }
-                        continue
-                    expected_t = (allowed_props.get(arg_k) or {}).get("type")
-                    allowed_types = (
-                        expected_t
-                        if isinstance(expected_t, list)
-                        else ([expected_t] if expected_t is not None else [])
-                    )
-                    type_ok = not allowed_types or any(
-                        (t == "string" and isinstance(arg_v, str))
-                        or (t == "integer" and isinstance(arg_v, int) and not isinstance(arg_v, bool))
-                        or (t == "boolean" and isinstance(arg_v, bool))
-                        or (t == "array" and isinstance(arg_v, list))
-                        or (t == "object" and isinstance(arg_v, dict))
-                        for t in allowed_types
-                    )
-                    if not type_ok:
-                        return {
-                            "jsonrpc": "2.0",
-                            "id": msg_id,
-                            "error": {
-                                "code": -32602,
-                                "message": f"Invalid params: argument {arg_k!r} must have type {expected_t}",
-                            },
-                        }
-                try:
-                    res = fn(**t_args)
-                    return {
-                        "jsonrpc": "2.0",
-                        "id": msg_id,
-                        "result": {
-                            "content": [{"type": "text", "text": json.dumps(res)}],
-                            "isError": False,
-                        },
-                    }
-                except Exception as exc:
-                    return {
-                        "jsonrpc": "2.0",
-                        "id": msg_id,
-                        "result": {
-                            "content": [{"type": "text", "text": json.dumps({"ok": False, "error": str(exc)})}],
-                            "isError": True,
-                        },
-                    }
-            return {
-                "jsonrpc": "2.0",
-                "id": msg_id,
-                "error": {"code": -32601, "message": f"Method not found: {method}"},
-            }
+                return self._handle_tool_call(msg_id, params)
+            return _jsonrpc_error(msg_id, -32601, f"Method not found: {method}")
 
         def run(self) -> None:
             for raw_line in sys.stdin:
@@ -269,11 +241,7 @@ except ImportError:  # pragma: no cover
                 try:
                     msg = json.loads(line)
                 except ValueError:
-                    err_resp = {
-                        "jsonrpc": "2.0",
-                        "id": None,
-                        "error": {"code": -32700, "message": "Parse error"},
-                    }
+                    err_resp = _jsonrpc_error(None, -32700, "Parse error")
                     sys.stdout.write(json.dumps(err_resp) + "\n")
                     sys.stdout.flush()
                     continue

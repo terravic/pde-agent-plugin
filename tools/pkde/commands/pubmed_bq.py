@@ -548,7 +548,6 @@ def analyze_cmd(
         )
 
     results = artifact["results"]
-    artifact.get("query", {})
 
     # Compute distributions.
     year_counts: Counter[str] = Counter()

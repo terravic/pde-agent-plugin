@@ -126,11 +126,42 @@ def _coerce_cell(value: str) -> Any:
         pass
     try:
         num = float(text)
-        if num == num and num not in (float("inf"), float("-inf")):
+        if math.isfinite(num):
             return num
     except ValueError:
         pass
     return text
+
+
+def _resolve_safe_input(input_file: Path) -> Path:
+    """Expand and resolve *input_file* after rejecting symlinks."""
+    input_raw = input_file.expanduser()
+    if not is_safe_to_open(input_raw):
+        raise ArtifactError(
+            f"refusing to read input file through symlink: {input_raw}",
+            detail="symlink exploitation guard",
+        )
+    return input_raw.resolve()
+
+
+def _write_custom_artifact(
+    artifact_path: Path,
+    record: dict[str, Any],
+    *,
+    nan_error: str,
+    nan_remedy: str,
+) -> None:
+    """Write a strict JSON custom artifact after rejecting symlinks."""
+    if not is_safe_to_open(artifact_path):
+        raise ArtifactError(
+            f"refusing to write artifact through symlink: {artifact_path}",
+            detail="symlink exploitation guard",
+        )
+    try:
+        serialized = json.dumps(record, indent=2, allow_nan=False) + "\n"
+    except ValueError as exc:
+        raise ArtifactError(nan_error, detail=str(exc), remedy=nan_remedy) from exc
+    artifact_path.write_text(serialized, encoding="utf-8")
 
 
 def _load_structured_input(path: Path, id_col: str | None = None) -> dict[str, Any]:
@@ -352,24 +383,13 @@ def ingest(
     norm_class = _validate_artifact_class(artifact_class)
     slug = _slugify(slug_name)
 
-    input_raw = input_file.expanduser()
-    if not is_safe_to_open(input_raw):
-        raise ArtifactError(
-            f"refusing to read input file through symlink: {input_raw}",
-            detail="symlink exploitation guard",
-        )
-    input_resolved = input_raw.resolve()
+    input_resolved = _resolve_safe_input(input_file)
     input_digest = provenance.sha256_file(input_resolved)
     normalized = _load_structured_input(input_resolved, id_col=id_col)
 
     target_dir = project.artifact_dir(norm_class, out)
     artifact_path = target_dir / f"{slug}.custom.json"
     meta_path = target_dir / f"{slug}.custom.meta.json"
-    if not is_safe_to_open(artifact_path):
-        raise ArtifactError(
-            f"refusing to write artifact through symlink: {artifact_path}",
-            detail="symlink exploitation guard",
-        )
 
     record: dict[str, Any] = {
         "schema": "pkde.custom-dataset.v1",
@@ -386,15 +406,12 @@ def ingest(
         record["columns"] = normalized["columns"]
     record["records"] = normalized.get("records", [])
 
-    try:
-        serialized = json.dumps(record, indent=2, allow_nan=False) + "\n"
-    except ValueError as exc:
-        raise ArtifactError(
-            f"input dataset {input_resolved.name} contains non-finite numeric values (NaN/Infinity)",
-            detail=str(exc),
-            remedy="replace NaN/Infinity values with null before ingesting",
-        ) from exc
-    artifact_path.write_text(serialized, encoding="utf-8")
+    _write_custom_artifact(
+        artifact_path,
+        record,
+        nan_error=f"input dataset {input_resolved.name} contains non-finite numeric values (NaN/Infinity)",
+        nan_remedy="replace NaN/Infinity values with null before ingesting",
+    )
 
     sidecar = provenance.Sidecar(
         tool="custom",
@@ -494,13 +511,7 @@ def run_cmd(
     norm_class = _validate_artifact_class(artifact_class)
     slug = _slugify(slug_name)
 
-    input_raw = input_file.expanduser()
-    if not is_safe_to_open(input_raw):
-        raise ArtifactError(
-            f"refusing to read input file through symlink: {input_raw}",
-            detail="symlink exploitation guard",
-        )
-    input_resolved = input_raw.resolve()
+    input_resolved = _resolve_safe_input(input_file)
     input_digest = provenance.sha256_file(input_resolved)
 
     target_dir = project.artifact_dir(norm_class, out)
@@ -626,20 +637,12 @@ def run_cmd(
         "mandatory_relays": relays,
     }
 
-    if not is_safe_to_open(artifact_path):
-        raise ArtifactError(
-            f"refusing to write artifact through symlink: {artifact_path}",
-            detail="symlink exploitation guard",
-        )
-    try:
-        serialized = json.dumps(record, indent=2, allow_nan=False) + "\n"
-    except ValueError as exc:
-        raise ArtifactError(
-            f"custom algorithm {algo_label!r} produced non-finite numeric values",
-            detail=str(exc),
-            remedy="replace NaN/Infinity values with null in algorithm output",
-        ) from exc
-    artifact_path.write_text(serialized, encoding="utf-8")
+    _write_custom_artifact(
+        artifact_path,
+        record,
+        nan_error=f"custom algorithm {algo_label!r} produced non-finite numeric values",
+        nan_remedy="replace NaN/Infinity values with null in algorithm output",
+    )
 
     sidecar = provenance.Sidecar(
         tool="custom",
@@ -739,11 +742,6 @@ def analyze(
     project = state.project()
 
     resolved_input = resolve_artifact(state, str(artifact_path), "custom artifact")
-    if not is_safe_to_open(resolved_input):
-        raise ArtifactError(
-            f"refusing to read custom artifact through symlink: {resolved_input}",
-            detail="symlink exploitation guard",
-        )
 
     doc = provenance.read_json(resolved_input, "custom artifact")
     if not isinstance(doc, dict):

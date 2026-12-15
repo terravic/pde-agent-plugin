@@ -169,6 +169,25 @@ def package_skill_to_zip(skill_dir: pathlib.Path, zip_path: pathlib.Path) -> Non
                 z.write(file_path, arcname=arcname)
 
 
+def _dir_mtime_utc(repo_dir: pathlib.Path, rel_path: pathlib.Path) -> datetime | None:
+    try:
+        resolved_repo = repo_dir.resolve()
+        target = (repo_dir / rel_path).resolve()
+        if not target.exists() or not target.is_relative_to(resolved_repo):
+            return None
+        mtimes = [target.stat().st_mtime]
+        if target.is_dir():
+            mtimes.extend(
+                p.stat().st_mtime
+                for p in target.rglob("*")
+                if _is_safe_path_within(p, target) and p.exists()
+            )
+        return datetime.fromtimestamp(max(mtimes), tz=UTC)
+    except Exception as e:
+        logger.debug("Could not determine modification time for '%s': %s", rel_path, e)
+    return None
+
+
 def get_git_last_commit_time(
     repo_dir: pathlib.Path, rel_path: pathlib.Path
 ) -> datetime | None:
@@ -188,26 +207,119 @@ def get_git_last_commit_time(
             return datetime.fromisoformat(ts_str.replace("Z", "+00:00")).astimezone(UTC)
     except (OSError, ValueError, subprocess.SubprocessError) as e:
         logger.debug("Git commit time lookup fell back to mtime for '%s': %s", rel_path, e)
+    return _dir_mtime_utc(repo_dir, rel_path)
 
+
+def _batch_git_last_commit_times(
+    repo_dir: pathlib.Path,
+    skill_dirs: list[pathlib.Path],
+) -> dict[pathlib.Path, datetime | None]:
+    """Resolve latest Git commit times for *skill_dirs* in a single streaming git log pass."""
+    if not skill_dirs:
+        return {}
+    resolved_repo = repo_dir.resolve()
+    results: dict[pathlib.Path, datetime | None] = {}
+
+    git_root: pathlib.Path | None = None
     try:
-        resolved_repo = repo_dir.resolve()
-        target = (repo_dir / rel_path).resolve()
-        if not target.exists() or not target.is_relative_to(resolved_repo):
-            return None
-        mtimes = [target.stat().st_mtime]
-        if target.is_dir():
-            mtimes.extend(
-                p.stat().st_mtime
-                for p in target.rglob("*")
-                if _is_safe_path_within(p, target) and p.exists()
+        top = subprocess.run(
+            ["git", "-C", str(resolved_repo), "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            check=False,
+        )
+        if top.returncode == 0 and top.stdout.strip():
+            git_root = pathlib.Path(top.stdout.strip()).resolve()
+    except (OSError, subprocess.SubprocessError):
+        git_root = None
+
+    if git_root is not None and resolved_repo.is_relative_to(git_root):
+        pending: dict[str, list[pathlib.Path]] = {}
+        for sd in skill_dirs:
+            try:
+                rel_key = sd.resolve().relative_to(git_root).as_posix()
+            except ValueError:
+                continue
+            pending.setdefault(rel_key, []).append(sd)
+
+        scan_rel = resolved_repo.relative_to(git_root).as_posix()
+        proc: subprocess.Popen[str] | None = None
+        try:
+            proc = subprocess.Popen(
+                [
+                    "git",
+                    "-C",
+                    str(git_root),
+                    "-c",
+                    "core.quotepath=false",
+                    "log",
+                    "--format=%x00%cI",
+                    "--name-only",
+                    "--",
+                    scan_rel,
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
             )
-        return datetime.fromtimestamp(max(mtimes), tz=UTC)
-    except Exception as e:
-        logger.debug("Could not determine modification time for '%s': %s", rel_path, e)
-    return None
+            current_ts: datetime | None = None
+            assert proc.stdout is not None
+            for raw_line in proc.stdout:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                if line.startswith("\x00"):
+                    try:
+                        current_ts = datetime.fromisoformat(
+                            line[1:].strip().replace("Z", "+00:00")
+                        ).astimezone(UTC)
+                    except ValueError:
+                        current_ts = None
+                    continue
+                if current_ts is None:
+                    continue
+                # Match the changed file and every ancestor directory against pending skill dirs.
+                cur = line
+                while cur:
+                    matched = pending.pop(cur, None)
+                    if matched:
+                        for sd in matched:
+                            results[sd] = current_ts
+                    slash = cur.rfind("/")
+                    cur = cur[:slash] if slash != -1 else ""
+                if "." in pending:
+                    for sd in pending.pop("."):
+                        results[sd] = current_ts
+                if not pending:
+                    break
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.debug("Batched git commit lookup fell back to mtime: %s", exc)
+        finally:
+            if proc is not None:
+                if proc.poll() is None:
+                    proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+
+    for sd in skill_dirs:
+        if sd not in results:
+            results[sd] = _dir_mtime_utc(repo_dir, sd.relative_to(repo_dir))
+    return results
 
 
-def discover_skills(repo_dir: pathlib.Path) -> list[dict[str, Any]]:
+def discover_skills(
+    repo_dir: pathlib.Path,
+    *,
+    include_git_times: bool = True,
+) -> list[dict[str, Any]]:
     """Discovers all skills with SKILL.md inside the repository directory."""
     skills: list[dict[str, Any]] = []
     resolved_repo_dir = repo_dir.resolve()
@@ -235,9 +347,10 @@ def discover_skills(repo_dir: pathlib.Path) -> list[dict[str, Any]]:
             else {}
         )
         raw_display = frontmatter.get("display_name") or meta_block.get("display_name")
+        display_str = str(raw_display).strip() if isinstance(raw_display, (str, int, float)) else ""
         display_name = (
-            str(raw_display).strip()
-            if isinstance(raw_display, (str, int, float)) and str(raw_display).strip()
+            display_str
+            if display_str
             else raw_name.replace("-", " ").replace("_", " ").title()
         )
 
@@ -257,9 +370,6 @@ def discover_skills(repo_dir: pathlib.Path) -> list[dict[str, Any]]:
             for p in skill_dir.rglob("*")
             if _is_safe_path_within(p, resolved_skill_dir) and p.is_file()
         ]
-        git_commit_time = get_git_last_commit_time(
-            repo_dir, skill_dir.relative_to(repo_dir)
-        )
 
         skills.append(
             {
@@ -268,9 +378,16 @@ def discover_skills(repo_dir: pathlib.Path) -> list[dict[str, Any]]:
                 "description": description[:2048],
                 "local_path": skill_dir,
                 "files": files,
-                "git_commit_time": git_commit_time,
+                "git_commit_time": None,
             }
         )
+
+    if include_git_times and skills:
+        commit_times = _batch_git_last_commit_times(
+            repo_dir, [s["local_path"] for s in skills]
+        )
+        for item in skills:
+            item["git_commit_time"] = commit_times.get(item["local_path"])
 
     skills.sort(key=lambda x: x["skill_id"])
     return skills
@@ -398,6 +515,36 @@ class AgentRegistryClient:
             )
         return None
 
+    def _run_cli_with_retry(
+        self,
+        cmd: list[str],
+        *,
+        retry_label: str,
+        error_prefix: str,
+        max_retries: int = 2,
+    ) -> None:
+        total_attempts = max_retries + 1
+        for attempt in range(total_attempts):
+            try:
+                res = self._run_cli(cmd)
+                if res.returncode == 0:
+                    return
+                err_msg = res.stderr.strip()
+            except (OSError, subprocess.SubprocessError) as exc:
+                err_msg = str(exc)
+            if attempt < max_retries:
+                logger.warning(
+                    "%s failed (attempt %d/%d), retrying in %ds: %s",
+                    retry_label,
+                    attempt + 1,
+                    total_attempts,
+                    attempt + 1,
+                    err_msg,
+                )
+                time.sleep(1.0 * (attempt + 1))
+            else:
+                raise RuntimeError(f"{error_prefix}: {err_msg}")
+
     def create_revision(
         self,
         target_skill: str,
@@ -417,29 +564,13 @@ class AgentRegistryClient:
             f"--project={self.project_id}",
             f"--payload={zip_path}",
         ]
-        total_attempts = max_retries + 1
-        for attempt in range(total_attempts):
-            try:
-                rev_res = self._run_cli(rev_cmd)
-                if rev_res.returncode == 0:
-                    return f"projects/{self.project_id}/locations/{self.location}/skills/{target_skill}/revisions/{rev_id}"
-                err_msg = rev_res.stderr.strip()
-            except (OSError, subprocess.SubprocessError) as exc:
-                err_msg = str(exc)
-            if attempt < max_retries:
-                logger.warning(
-                    "Revision creation for '%s' failed (attempt %d/%d), retrying in %ds: %s",
-                    target_skill,
-                    attempt + 1,
-                    total_attempts,
-                    attempt + 1,
-                    err_msg,
-                )
-                time.sleep(1.0 * (attempt + 1))
-            else:
-                raise RuntimeError(
-                    f"Failed to create revision '{rev_id}' for skill '{target_skill}': {err_msg}"
-                )
+        self._run_cli_with_retry(
+            rev_cmd,
+            retry_label=f"Revision creation for '{target_skill}'",
+            error_prefix=f"Failed to create revision '{rev_id}' for skill '{target_skill}'",
+            max_retries=max_retries,
+        )
+        return f"projects/{self.project_id}/locations/{self.location}/skills/{target_skill}/revisions/{rev_id}"
 
     def activate_skill(
         self,
@@ -465,29 +596,12 @@ class AgentRegistryClient:
         if description:
             update_cmd.append(f"--description={description}")
 
-        total_attempts = max_retries + 1
-        for attempt in range(total_attempts):
-            try:
-                update_res = self._run_cli(update_cmd)
-                if update_res.returncode == 0:
-                    return
-                err_msg = update_res.stderr.strip()
-            except (OSError, subprocess.SubprocessError) as exc:
-                err_msg = str(exc)
-            if attempt < max_retries:
-                logger.warning(
-                    "Activation for '%s' failed (attempt %d/%d), retrying in %ds: %s",
-                    target_skill,
-                    attempt + 1,
-                    total_attempts,
-                    attempt + 1,
-                    err_msg,
-                )
-                time.sleep(1.0 * (attempt + 1))
-            else:
-                raise RuntimeError(
-                    f"Failed to activate skill '{target_skill}': {err_msg}"
-                )
+        self._run_cli_with_retry(
+            update_cmd,
+            retry_label=f"Activation for '{target_skill}'",
+            error_prefix=f"Failed to activate skill '{target_skill}'",
+            max_retries=max_retries,
+        )
 
     def sync_skill(
         self,
@@ -679,7 +793,7 @@ def package_all_skills_to_dir(
 ) -> list[dict[str, Any]]:
     """Discover all skills in *skills_dir* and package each into *output_dir*/<skill_id>.zip."""
     output_dir.mkdir(parents=True, exist_ok=True)
-    discovered = discover_skills(skills_dir)
+    discovered = discover_skills(skills_dir, include_git_times=False)
     packaged: list[dict[str, Any]] = []
     for item in discovered:
         skill_id = item["skill_id"]
@@ -907,15 +1021,13 @@ def _resolve_positive_int_opt(
 ) -> int:
     if cli_val is not None:
         val = cli_val
+    elif raw_env := os.environ.get(env_name, "").strip():
+        try:
+            val = int(raw_env)
+        except ValueError:
+            parser.error(f"Invalid {env_name}={raw_env!r}: must be a positive integer")
     else:
-        raw_env = os.environ.get(env_name, "").strip()
-        if not raw_env:
-            val = default
-        else:
-            try:
-                val = int(raw_env)
-            except ValueError:
-                parser.error(f"Invalid {env_name}={raw_env!r}: must be a positive integer")
+        val = default
     if val < 1:
         parser.error(f"{flag_name} must be >= 1 (got {val})")
     return val

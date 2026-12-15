@@ -155,40 +155,42 @@ def source_commit(tree: Path | None = None) -> dict[str, object]:
     status = _git("status", "--porcelain", "--", ".", cwd=tree)
     dirty = None if status is None else bool(status)
 
-    inputs = _git("status", "--porcelain", "--", *PROVISIONING_INPUTS, cwd=tree)
-    dirty_inputs = (
-        None
-        if inputs is None
-        else [line[3:].strip() for line in inputs.splitlines() if line.strip()]
-    )
+    if status == "":
+        dirty_inputs: list[str] | None = []
+    else:
+        inputs = _git("status", "--porcelain", "--", *PROVISIONING_INPUTS, cwd=tree)
+        dirty_inputs = (
+            None
+            if inputs is None
+            else [line[3:].strip() for line in inputs.splitlines() if line.strip()]
+        )
 
     on_origin: bool | None = None
     remote_ref: str | None = None
-    refs_output = _git(
-        "for-each-ref", "--format=%(refname)", "refs/remotes/origin/", cwd=tree
+    matching = _git(
+        "for-each-ref",
+        "--count=1",
+        "--contains",
+        head,
+        "--format=%(refname)",
+        "refs/remotes/origin/",
+        cwd=tree,
     )
-    if refs_output is not None:
-        refs = [r.strip() for r in refs_output.splitlines() if r.strip()]
-        if refs:
+    if matching:
+        first_ref = matching.splitlines()[0].strip()
+        if first_ref:
+            on_origin = True
+            remote_ref = first_ref.replace("refs/remotes/", "", 1)
+    elif matching is not None:
+        any_origin = _git(
+            "for-each-ref",
+            "--count=1",
+            "--format=%(refname)",
+            "refs/remotes/origin/",
+            cwd=tree,
+        )
+        if any_origin:
             on_origin = False
-            for ref in refs:
-                short_ref = ref.replace("refs/remotes/", "", 1)
-                try:
-                    probe = subprocess.run(
-                        ["git", "merge-base", "--is-ancestor", head, short_ref],
-                        cwd=str(tree),
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        timeout=10,
-                        check=False,
-                    )
-                except (OSError, subprocess.SubprocessError):
-                    continue
-                if probe.returncode == 0:
-                    on_origin = True
-                    remote_ref = short_ref
-                    break
 
     return {
         "commit": head,
@@ -524,7 +526,7 @@ def archived(home: Path, version: str) -> str | None:
     if not archive.is_dir():
         return None
     try:
-        wanted = sanitize_slug(version.replace(":", "-"))
+        wanted = sanitize_slug(version)
     except ValueError:
         return None
     exact = confine_path(archive, Path(f"{wanted}.txt"))
