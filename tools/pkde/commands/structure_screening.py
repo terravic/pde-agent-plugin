@@ -818,11 +818,16 @@ def make_pocket_runner(
     A callable ``(StructureCandidate) -> PocketResult`` suitable for
     passing to ``screen_structures(pocket_runner=...)``.
     """
+    import inspect
+
     from click.testing import CliRunner
 
     from ..cli import cli
 
-    runner = CliRunner(mix_stderr=False)
+    runner_kwargs: dict[str, Any] = {}
+    if "mix_stderr" in inspect.signature(CliRunner.__init__).parameters:
+        runner_kwargs["mix_stderr"] = False
+    runner = CliRunner(**runner_kwargs)
 
     def _run(candidate: StructureCandidate) -> PocketResult:
         # --- Phase 1: pkde pocket run ---

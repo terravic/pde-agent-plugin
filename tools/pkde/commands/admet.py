@@ -1016,26 +1016,28 @@ def topical_cmd(
     emit = Emitter(as_json=as_json, quiet=quiet)
     target_dir = state.project().artifact_dir(ARTIFACT_CLASS, out)
 
-    # --- Resolve logP ---
-    if logp is not None:
-        logp_used = logp
-        logp_source = "user-provided"
-    else:
-        try:
-            logp_used = _compute_logp_from_smiles(smiles)
-            logp_source = "RDKit MolLogP"
-        except DependencyError as e:
+    # --- Parse SMILES first so salt counterions are stripped before logP/MW ---
+    try:
+        _mol, canonical, fragment_notes, _ = _parse_smiles(smiles)
+    except DependencyError as e:
+        if logp is None:
             raise Refusal(
                 "RDKit is not available and --logp was not provided",
                 detail="logP is required for the Potts-Guy equation",
                 remedy="install RDKit or provide --logp explicitly",
             ) from e
+        raise
 
-    # --- Compute MW from SMILES ---
-    mw = _compute_mw_from_smiles(smiles)
+    # --- Resolve logP (from stripped parent molecule) ---
+    if logp is not None:
+        logp_used = logp
+        logp_source = "user-provided"
+    else:
+        logp_used = _compute_logp_from_smiles(canonical)
+        logp_source = "RDKit MolLogP"
 
-    # --- Parse SMILES for canonical form ---
-    _mol, canonical, fragment_notes, _ = _parse_smiles(smiles)
+    # --- Compute MW from stripped parent molecule ---
+    mw = _compute_mw_from_smiles(canonical)
     slug = _slug(name) if name else _slug(canonical)
 
     # --- Potts-Guy log Kp ---

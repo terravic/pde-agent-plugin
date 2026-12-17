@@ -1089,9 +1089,43 @@ def _collect_environment_readiness(project_root: Path) -> dict[str, Any]:
     }
 
 
+def _has_symlink_ancestor_within(root: Path, path: Path) -> bool:
+    """Return True if *path* or any intermediate component below *root* is a symlink."""
+    root_resolved = root.resolve()
+    cur = path
+    while True:
+        if cur.is_symlink():
+            return True
+        if cur == root or cur == root_resolved or cur == cur.parent:
+            return False
+        cur = cur.parent
+
+
+def _is_confined_dir(root: Path, path: Path) -> bool:
+    """Return True if *path* is a real directory confined inside *root*."""
+    if _has_symlink_ancestor_within(root, path):
+        return False
+    try:
+        resolved = path.resolve()
+    except (OSError, RuntimeError):
+        return False
+    return resolved.is_relative_to(root.resolve()) and path.is_dir()
+
+
+def _is_confined_file(root: Path, path: Path) -> bool:
+    """Return True if *path* is a real file confined inside *root*."""
+    if _has_symlink_ancestor_within(root, path):
+        return False
+    try:
+        resolved = path.resolve()
+    except (OSError, RuntimeError):
+        return False
+    return resolved.is_relative_to(root.resolve()) and path.is_file()
+
+
 def _collect_events(project_root: Path) -> list[dict[str, Any]]:
     events_path = project_root / controlstore.CONTROL_DIR / "events.ndjson"
-    if not events_path.is_file() or not is_safe_to_open(events_path):
+    if not _is_confined_file(project_root, events_path):
         return []
     events: list[dict[str, Any]] = []
     for line in events_path.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -1901,10 +1935,10 @@ def _collect_yaml_or_json_dir(project_root: Path, dir_name: str, existing: list[
     results = list(existing)
     seen_ids = {str(r.get("id") or r.get("concept_id") or r.get("assessment_id") or r.get("decision_id") or "") for r in results}
     target_dir = project_root / dir_name
-    if not target_dir.is_dir():
+    if not _is_confined_dir(project_root, target_dir):
         return results
     for fpath in sorted(target_dir.glob("*")):
-        if not fpath.is_file() or not is_safe_to_open(fpath):
+        if not _is_confined_file(project_root, fpath):
             continue
         if fpath.suffix.lower() not in (".yaml", ".yml", ".json"):
             continue
@@ -1931,7 +1965,7 @@ def collect_dashboard_bundle(project_root: Path | str) -> dict[str, Any]:
     # Read program.yaml if present
     program_cfg: dict[str, Any] = {}
     for cand in (root / ".pkde" / "program.yaml", root / "program.yaml"):
-        if cand.is_file() and is_safe_to_open(cand):
+        if _is_confined_file(root, cand):
             try:
                 loaded = _safe_yaml_load(cand.read_text(encoding="utf-8"))
                 if isinstance(loaded, dict):
@@ -2006,9 +2040,9 @@ def collect_dashboard_bundle(project_root: Path | str) -> dict[str, Any]:
     # Collect Layer 2 Program State
     program_state_docs: list[dict[str, Any]] = []
     ps_dir = root / "program-state"
-    if ps_dir.is_dir():
+    if _is_confined_dir(root, ps_dir):
         for md_file in sorted(ps_dir.glob("*.md")):
-            if not md_file.is_file() or not is_safe_to_open(md_file):
+            if not _is_confined_file(root, md_file):
                 continue
             raw_md = md_file.read_text(encoding="utf-8", errors="replace")
             title = _extract_title(raw_md, md_file.stem)
@@ -2029,9 +2063,9 @@ def collect_dashboard_bundle(project_root: Path | str) -> dict[str, Any]:
     # Collect Layer 3 Gates
     gates: list[dict[str, Any]] = []
     gates_dir = root / "gates"
-    if gates_dir.is_dir():
+    if _is_confined_dir(root, gates_dir):
         for md_file in sorted(gates_dir.rglob("*.md")):
-            if not md_file.is_file() or not is_safe_to_open(md_file):
+            if not _is_confined_file(root, md_file):
                 continue
             raw_md = md_file.read_text(encoding="utf-8", errors="replace")
             rel_p = str(md_file.relative_to(root))
@@ -2050,7 +2084,7 @@ def collect_dashboard_bundle(project_root: Path | str) -> dict[str, Any]:
     # Collect Layer 4 Executive Summary
     exec_doc: dict[str, Any] | None = None
     exec_path = root / "executive" / "program-summary.md"
-    if exec_path.is_file() and is_safe_to_open(exec_path):
+    if _is_confined_file(root, exec_path):
         raw_md = exec_path.read_text(encoding="utf-8", errors="replace")
         html_out, _, _ = _render_markdown_with_annotations(
             raw_md, root, "executive/program-summary.md"
@@ -2255,11 +2289,12 @@ def build_dashboard_html(
     bundle["program"]["standalone_mode"] = bool(standalone_mode)
 
     template_dir = Path(__file__).resolve().parent.parent / "site_templates"
-    # Safe JSON embedding inside <script>: escape </script> and <!--
+    # Safe RFC 8259 JSON embedding inside <script>: escape < (prevents </script> and <!-- breakouts)
     bundle_json = (
         json.dumps(bundle, ensure_ascii=False, default=str)
-        .replace("</", "<\\/")
-        .replace("<!--", "<\\!--")
+        .replace("<", "\\u003c")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
     )
 
     if jinja2 is not None:
@@ -2276,12 +2311,16 @@ def build_dashboard_html(
     else:
         raw_tpl = (template_dir / "dashboard.html").read_text(encoding="utf-8")
         prog = bundle["program"]
-        rendered = (
-            raw_tpl.replace("{{ program.name }}", html_mod.escape(str(prog.get("name", ""))))
-            .replace("{{ program.stage }}", html_mod.escape(str(prog.get("stage", ""))))
-            .replace("{{ program.cli_version }}", html_mod.escape(str(prog.get("cli_version", ""))))
-            .replace("{{ bundle_json | safe }}", bundle_json)
-        )
+        # Single-pass substitution prevents user-controlled placeholders (e.g. program.name)
+        # from being re-interpolated by later replacements.
+        replacements = {
+            "{{ program.name }}": html_mod.escape(str(prog.get("name", ""))),
+            "{{ program.stage }}": html_mod.escape(str(prog.get("stage", ""))),
+            "{{ program.cli_version }}": html_mod.escape(str(prog.get("cli_version", ""))),
+            "{{ bundle_json | safe }}": bundle_json,
+        }
+        placeholder_re = re.compile("|".join(re.escape(k) for k in replacements))
+        rendered = placeholder_re.sub(lambda m: replacements[m.group(0)], raw_tpl)
 
     if output_path is not None:
         out_cand = Path(output_path).expanduser()
@@ -2975,6 +3014,10 @@ def bootstrap_prompt_session(
     resolved_host = (host or _default_dashboard_host()).strip() or "127.0.0.1"
     root = Path(project_root).expanduser().resolve()
     if fresh and root.is_dir():
+        if root == _repo_root().resolve():
+            raise UsageError(
+                "Refusing fresh=True reset on repository root; pass an isolated workspace directory."
+            )
         for stale_dir in (
             "raw",
             "findings",
@@ -2988,11 +3031,11 @@ def bootstrap_prompt_session(
             ".pkde/control",
         ):
             target_dir = root / stale_dir
-            if target_dir.is_dir():
+            if _is_confined_dir(root, target_dir):
                 shutil.rmtree(target_dir, ignore_errors=True)
         for stale_file in (".pkde/program.yaml", "program.yaml", "dashboard.html"):
             target_file = root / stale_file
-            if target_file.is_file():
+            if _is_confined_file(root, target_file):
                 try:
                     target_file.unlink()
                 except OSError:

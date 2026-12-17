@@ -60,6 +60,9 @@ _YAML_REQUIRED_FIELDS = [
     "report_to",
 ]
 
+# Optional YAML input fields preserved across create/update/revise when present.
+_YAML_OPTIONAL_FIELDS = ("liability_justification",)
+
 # Fields the CLI manages; never overwritten from YAML input.
 _CLI_MANAGED_FIELDS = {"id", "revision", "state", "created_at", "committed_at"}
 
@@ -315,6 +318,9 @@ def create_cmd(
     }
     for field in _YAML_REQUIRED_FIELDS:
         record[field] = data[field]
+    for field in _YAML_OPTIONAL_FIELDS:
+        if field in data:
+            record[field] = data[field]
     record["created_at"] = _utc_now()
     record["committed_at"] = None
 
@@ -404,7 +410,7 @@ def update_cmd(
     data = _load_yaml(yaml_path)
 
     # Update content fields (never touch CLI-managed fields).
-    for field in _YAML_REQUIRED_FIELDS:
+    for field in (*_YAML_REQUIRED_FIELDS, *_YAML_OPTIONAL_FIELDS):
         if field in data:
             record[field] = data[field]
 
@@ -653,7 +659,7 @@ def revise_cmd(
         "revision": new_revision,
         "state": "proposed",
     }
-    for field in _YAML_REQUIRED_FIELDS:
+    for field in (*_YAML_REQUIRED_FIELDS, *_YAML_OPTIONAL_FIELDS):
         if field in latest:
             record[field] = latest[field]
     record["created_at"] = _utc_now()

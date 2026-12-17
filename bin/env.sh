@@ -21,7 +21,14 @@ if [ -n "${PKDE_PYTHON:-}" ]; then
 elif [ -x "$PKDE_ROOT/.venv/bin/python" ]; then
   export PKDE_PYTHON="$PKDE_ROOT/.venv/bin/python"
 else
-  export PKDE_PYTHON="python3"
+  _PKDE_PY3="$(command -v python3 2>/dev/null || true)"
+  if [ -z "$_PKDE_PY3" ] || [ ! -f "$_PKDE_PY3" ] || [ ! -x "$_PKDE_PY3" ]; then
+    echo "PKDE_PYTHON could not be resolved: python3 not found on PATH" >&2
+    unset _PKDE_PY3
+    return 1 2>/dev/null || exit 1
+  fi
+  export PKDE_PYTHON="$_PKDE_PY3"
+  unset _PKDE_PY3
 fi
 if [ -d "$PKDE_ROOT/.venv/bin" ]; then
   export PATH="$PKDE_ROOT/bin:$PKDE_ROOT/.venv/bin:$PATH"

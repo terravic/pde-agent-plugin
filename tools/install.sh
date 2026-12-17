@@ -157,7 +157,11 @@ else
   ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 fi
 PROX_DIR="$ROOT_DIR/tools/vendor/hypex/hypothesis-explorer/tools/prox"
-if [ -n "${PKDE_PYTHON:-}" ] && [ -x "${PKDE_PYTHON}" ]; then
+if [ -n "${PKDE_PYTHON:-}" ]; then
+  if [ ! -f "${PKDE_PYTHON}" ] || [ ! -x "${PKDE_PYTHON}" ]; then
+    echo "prox: PKDE_PYTHON points to an invalid or non-executable path: ${PKDE_PYTHON}" >&2
+    exit 1
+  fi
   PY_BIN="$PKDE_PYTHON"
 elif [ -x "$ROOT_DIR/.venv/bin/python" ]; then
   PY_BIN="$ROOT_DIR/.venv/bin/python"

@@ -1486,6 +1486,10 @@ def margins_cmd(
     # --- 2c. Read clinical PK artifact (optional, Item 1) ---
     clinical_pk_doc: dict[str, Any] | None = None
     clinical_pk_path: Path | None = None
+    clin_cmax: Any = None
+    clin_cmax_units: Any = None
+    clin_auc: Any = None
+    clin_auc_units: Any = None
     if clinical_pk_file is not None:
         clinical_pk_path = resolve_artifact(
             state, clinical_pk_file, "clinical PK NCA artifact"
@@ -1503,6 +1507,13 @@ def margins_cmd(
                 ),
                 remedy="use a file produced by `pkde pk nca`",
             )
+        clin_params = clinical_pk_doc.get("parameters", {})
+        clin_cmax = clin_params.get("cmax")
+        clin_cmax_units = clin_params.get("cmax_units")
+        clin_auc_0_inf = clin_params.get("auc_0_inf")
+        clin_auc_0_t = clin_params.get("auc_0_t")
+        clin_auc_units = clin_params.get("auc_units")
+        clin_auc = clin_auc_0_inf if clin_auc_0_inf is not None else clin_auc_0_t
 
     # --- 3. Same-study detection (Item 2) ---
     same_study_reason = _detect_same_study(tox_doc, pk_doc, tox_path, pk_path)
@@ -1541,15 +1552,6 @@ def margins_cmd(
         if clinical_pk_doc is not None:
             # Dual-margin mode: animal_margin + clinical_ti
             animal_margin = ti_values if ti_values else None
-
-            # Compute clinical TI from clinical PK
-            clin_params = clinical_pk_doc.get("parameters", {})
-            clin_cmax = clin_params.get("cmax")
-            clin_cmax_units = clin_params.get("cmax_units")
-            clin_auc_0_inf = clin_params.get("auc_0_inf")
-            clin_auc_0_t = clin_params.get("auc_0_t")
-            clin_auc_units = clin_params.get("auc_units")
-            clin_auc = clin_auc_0_inf if clin_auc_0_inf is not None else clin_auc_0_t
 
             clinical_margin_notes: list[str] = []
             clinical_ti = (
@@ -1675,26 +1677,31 @@ def margins_cmd(
                 remedy="ensure the safety-pharm artifact has both fields",
             )
 
-        # Guard: pk_cmax must exist and be positive before hERG margin
-        if pk_cmax is None:
+        # Use clinical therapeutic Cmax in dual-margin mode, falling back to pk_cmax
+        herg_cmax = clin_cmax if clinical_pk_doc is not None else pk_cmax
+        herg_cmax_units = clin_cmax_units if clinical_pk_doc is not None else pk_cmax_units
+        herg_cmax_label = "clinical PK" if clinical_pk_doc is not None else "PK"
+
+        # Guard: therapeutic Cmax must exist and be positive before hERG margin
+        if herg_cmax is None:
             raise SchemaError(
-                "PK NCA artifact missing cmax parameter -- "
+                f"{herg_cmax_label} NCA artifact missing cmax parameter -- "
                 "cannot compute hERG safety margin",
                 remedy="ensure the PK NCA artifact was produced by `pkde pk nca`",
             )
-        if pk_cmax <= 0:
+        if herg_cmax <= 0:
             raise SchemaError(
-                f"PK Cmax must be positive for hERG margin, got {pk_cmax}",
+                f"{herg_cmax_label} Cmax must be positive for hERG margin, got {herg_cmax}",
                 remedy="ensure the PK NCA artifact was produced by `pkde pk nca`",
             )
 
-        # Verify units match between hERG IC50 and PK Cmax
-        if herg_ic50_units != pk_cmax_units:
+        # Verify units match between hERG IC50 and therapeutic Cmax
+        if herg_ic50_units != herg_cmax_units:
             raise Refusal(
-                "unit mismatch between hERG IC50 and PK Cmax",
+                f"unit mismatch between hERG IC50 and {herg_cmax_label} Cmax",
                 detail=(
                     f"herg_ic50_units={herg_ic50_units!r}, "
-                    f"PK cmax_units={pk_cmax_units!r}"
+                    f"{herg_cmax_label} cmax_units={herg_cmax_units!r}"
                 ),
                 remedy=(
                     "ensure both use the same concentration units "
@@ -1702,12 +1709,13 @@ def margins_cmd(
                 ),
             )
 
-        herg_margin = herg_ic50 / pk_cmax
+        herg_margin = herg_ic50 / herg_cmax
         record["herg"] = {
             "ic50": herg_ic50,
             "ic50_units": herg_ic50_units,
-            "pk_cmax": pk_cmax,
-            "pk_cmax_units": pk_cmax_units,
+            "pk_cmax": herg_cmax,
+            "pk_cmax_units": herg_cmax_units,
+            "cmax_source": "clinical_pk" if clinical_pk_doc is not None else "pk",
             "safety_margin": round(herg_margin, 4),
         }
 
@@ -1890,6 +1898,45 @@ def _analyze_margins(
     3. **Single-margin** (legacy) -- ``margins`` contains the TI values
        and thresholds apply directly.
     """
+    def _evaluate_herg() -> str | None:
+        herg = doc.get("herg")
+        if herg is None:
+            return None
+        herg_margin = herg.get("safety_margin")
+        if herg_margin is None:
+            return None
+        metrics["herg_safety_margin"] = herg_margin
+        herg_threshold = thresholds.get("herg_safety_margin")
+        herg_marginal = thresholds.get("herg_marginal")
+
+        if herg_margin >= herg_threshold:
+            assessment["herg"] = {
+                "status": "acceptable",
+                "message": (
+                    f"hERG safety margin {herg_margin:.1f}-fold meets "
+                    f"the {herg_threshold:.0f}-fold threshold"
+                ),
+            }
+            return "acceptable"
+        if herg_margin >= herg_marginal:
+            assessment["herg"] = {
+                "status": "flagged",
+                "message": (
+                    f"hERG safety margin {herg_margin:.1f}-fold is below "
+                    f"the {herg_threshold:.0f}-fold threshold but above "
+                    f"the {herg_marginal:.0f}-fold marginal boundary"
+                ),
+            }
+            return "flagged"
+        assessment["herg"] = {
+            "status": "flagged",
+            "message": (
+                f"hERG safety margin {herg_margin:.1f}-fold is below "
+                f"the {herg_marginal:.0f}-fold marginal boundary"
+            ),
+        }
+        return "flagged"
+
     # --- Item 3: indeterminate verdict ---
     if doc.get("verdict") == "indeterminate":
         reason = doc.get(
@@ -1901,7 +1948,8 @@ def _analyze_margins(
             "status": "indeterminate",
             "message": reason,
         }
-        assessment["verdict"] = "indeterminate"
+        herg_status = _evaluate_herg()
+        assessment["verdict"] = "flagged" if herg_status == "flagged" else "indeterminate"
         assessment["verdict_reason"] = reason
         return
 
@@ -1909,7 +1957,7 @@ def _analyze_margins(
     ti_minimum = thresholds.get("ti_minimum")
 
     if margins is None:
-        # NOAEL exposure absent -- cannot compute TI
+        # NOAEL exposure absent -- cannot compute TI, but still evaluate hERG if present
         note = doc.get(
             "margin_note",
             "NOAEL exposure data not available; therapeutic index cannot be computed",
@@ -1918,7 +1966,8 @@ def _analyze_margins(
             "status": "incomplete",
             "message": note,
         }
-        assessment["verdict"] = "incomplete"
+        herg_status = _evaluate_herg()
+        assessment["verdict"] = "flagged" if herg_status == "flagged" else "incomplete"
         return
 
     # --- Dual-margin mode (Item 1): record animal_margin, grade clinical_ti ---
@@ -1987,41 +2036,8 @@ def _analyze_margins(
             }
 
     # --- hERG margin assessment (if present in margins artifact) ---
-    herg = doc.get("herg")
-    if herg is not None:
-        herg_margin = herg.get("safety_margin")
-        if herg_margin is not None:
-            metrics["herg_safety_margin"] = herg_margin
-            herg_threshold = thresholds.get("herg_safety_margin")
-            herg_marginal = thresholds.get("herg_marginal")
-
-            if herg_margin >= herg_threshold:
-                assessment["herg"] = {
-                    "status": "acceptable",
-                    "message": (
-                        f"hERG safety margin {herg_margin:.1f}-fold meets "
-                        f"the {herg_threshold:.0f}-fold threshold"
-                    ),
-                }
-            elif herg_margin >= herg_marginal:
-                assessment["herg"] = {
-                    "status": "flagged",
-                    "message": (
-                        f"hERG safety margin {herg_margin:.1f}-fold is below "
-                        f"the {herg_threshold:.0f}-fold threshold but above "
-                        f"the {herg_marginal:.0f}-fold marginal boundary"
-                    ),
-                }
-                ti_status = "flagged"
-            else:
-                assessment["herg"] = {
-                    "status": "flagged",
-                    "message": (
-                        f"hERG safety margin {herg_margin:.1f}-fold is below "
-                        f"the {herg_marginal:.0f}-fold marginal boundary"
-                    ),
-                }
-                ti_status = "flagged"
+    if _evaluate_herg() == "flagged":
+        ti_status = "flagged"
 
     assessment["verdict"] = ti_status
 

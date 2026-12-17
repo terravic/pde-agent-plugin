@@ -256,6 +256,7 @@ def _batch_git_last_commit_times(
                     "-c",
                     "core.quotepath=false",
                     "log",
+                    "-c",
                     "--format=%x00%cI",
                     "--name-only",
                     "--",

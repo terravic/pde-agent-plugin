@@ -2160,7 +2160,18 @@ def pkde_render_dashboard(
 ) -> dict[str, Any]:
     """Build the self-contained PkDE Interactive Scientific Dashboard HTML."""
     project_root = resolve_project_root(project_dir)
-    out = Path(output_path).expanduser().resolve() if output_path else None
+    out: Path | None = None
+    if output_path:
+        cand = Path(output_path).expanduser()
+        raw_out = cand if cand.is_absolute() else (project_root / cand)
+        if not is_safe_to_open(raw_out):
+            raise ValueError(f"Refusing to write dashboard through symlink: {output_path!r}")
+        resolved_out = raw_out.resolve()
+        if not resolved_out.is_relative_to(project_root.resolve()):
+            raise ValueError(
+                f"output_path must reside inside project_dir ({project_root}): {output_path!r}"
+            )
+        out = resolved_out
     out_path, bundle = build_dashboard_html(
         project_root, output_path=out, standalone_mode=True
     )

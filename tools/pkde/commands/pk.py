@@ -979,6 +979,17 @@ def scale_cmd(
         bw = _get_body_weight(doc, nca_path)
         cl, vd, cl_units, vd_units = _extract_pk_for_scaling(doc)
 
+        # Allometric scaling (Y = a * BW^b, Boxenbaum 1982 / Mahmood & Balian 1996)
+        # operates on whole-body (absolute) CL and Vd.  When pk nca was run without
+        # body_weight_kg, it reports weight-normalized per-kg values ("mg/kg / ...");
+        # convert those to absolute whole-body values via * bw before scaling.
+        if cl_units.startswith("mg/kg /"):
+            cl = cl * bw
+            cl_units = cl_units.replace("mg/kg /", "mg /", 1)
+        if vd_units.startswith("mg/kg /"):
+            vd = vd * bw
+            vd_units = vd_units.replace("mg/kg /", "mg /", 1)
+
         species_data.append(
             {
                 "species": species,

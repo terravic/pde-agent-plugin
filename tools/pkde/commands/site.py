@@ -1564,21 +1564,45 @@ def build_cmd(
 
     # 5b. Bundle raw/ artifacts into the site output for self-containment
     if bundled:
+        root_resolved = project.root.resolve()
         raw_src = project.root / "raw"
-        if raw_src.is_dir():
+        if (
+            raw_src.is_dir()
+            and not raw_src.is_symlink()
+            and raw_src.resolve().is_relative_to(root_resolved)
+        ):
             raw_dst = out_path / "raw"
             if raw_dst.exists():
                 shutil.rmtree(raw_dst)
+            _base_ignore = shutil.ignore_patterns(
+                ".*",
+                "__pycache__",
+                "*.pyc",
+                ".DS_Store",
+            )
+
+            def _safe_raw_ignore(directory: str, names: list[str]) -> set[str]:
+                ignored = set(_base_ignore(directory, names))
+                dir_path = Path(directory)
+                for name in names:
+                    if name in ignored:
+                        continue
+                    cand = dir_path / name
+                    if cand.is_symlink():
+                        ignored.add(name)
+                        continue
+                    try:
+                        if not cand.resolve().is_relative_to(root_resolved):
+                            ignored.add(name)
+                    except (OSError, RuntimeError):
+                        ignored.add(name)
+                return ignored
+
             shutil.copytree(
                 raw_src,
                 raw_dst,
-                symlinks=True,
-                ignore=shutil.ignore_patterns(
-                    ".*",
-                    "__pycache__",
-                    "*.pyc",
-                    ".DS_Store",
-                ),
+                symlinks=False,
+                ignore=_safe_raw_ignore,
             )
 
     # 6. Record build in publish-state.json
@@ -1785,15 +1809,35 @@ def export_cmd(state: AppState, output: str | None, site_dir: str) -> None:
         output = str(project_root / f"{slug}-site.zip")
 
     out_path = Path(output)
+    if out_path.is_symlink():
+        raise ArtifactError(
+            f"refusing to write exported site through symlink: {out_path}",
+            detail="symlink exploitation guard",
+        )
 
+    site_resolved = site_path.resolve()
     with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        for root_dir, dirs, files in os.walk(site_path):
-            # Skip hidden dirs
-            dirs[:] = [d for d in dirs if not d.startswith(".")]
+        for root_dir, dirs, files in os.walk(site_path, followlinks=False):
+            # Skip hidden dirs and symlinks (prevent escaping site_path)
+            root_path = Path(root_dir)
+            dirs[:] = [
+                d
+                for d in dirs
+                if not d.startswith(".")
+                and not (root_path / d).is_symlink()
+                and (root_path / d).resolve().is_relative_to(site_resolved)
+            ]
             for f in files:
                 if f.startswith("."):
                     continue
-                full = Path(root_dir) / f
+                full = root_path / f
+                if full.is_symlink():
+                    continue
+                try:
+                    if not full.resolve().is_relative_to(site_resolved):
+                        continue
+                except (OSError, RuntimeError):
+                    continue
                 arcname = full.relative_to(site_path)
                 zf.write(full, arcname)
 

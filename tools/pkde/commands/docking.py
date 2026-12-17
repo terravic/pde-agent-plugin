@@ -2295,8 +2295,9 @@ def _parse_ligand_coords(
     elif suffix == ".mol2":
         coords = _parse_heavy_atoms_mol2(text)
     else:
-        # PDB or PDBQT
-        coords = _parse_heavy_atoms_pdb(text)
+        # PDB or PDBQT (extract first model from multi-model files such as Vina .poses.pdbqt)
+        first_model = _split_pdbqt_models(text)[0]
+        coords = _parse_heavy_atoms_pdb(first_model)
 
     if not coords:
         raise ArtifactError(
