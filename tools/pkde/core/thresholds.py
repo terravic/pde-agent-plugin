@@ -1284,7 +1284,7 @@ def _load_program_file(project_root: Path) -> dict[str, Any]:
             detail="symlink exploitation guard",
         )
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        data = yaml.safe_load(path.read_text(encoding="utf-8-sig")) or {}
     except Exception as exc:
         raise ThresholdError(f"could not parse {path}", detail=str(exc)) from exc
     if not isinstance(data, dict):

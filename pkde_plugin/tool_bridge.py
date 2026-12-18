@@ -753,16 +753,21 @@ def _expire_lease_if_stale(
     project_root: Path,
     lease_path: Path,
     lease: dict[str, Any],
+    *,
+    persist: bool = True,
 ) -> bool:
-    """Mark a held lease ``expired`` if its ``expires_at`` is in the past.
+    """Return True if a held lease's ``expires_at`` is in the past.
 
-    Returns True when the lease was expired by this call.  A lease without a
+    When *persist* is True (caller holds :func:`_lease_lock`), marks the
+    record ``expired`` on disk and logs ``lease.expired``.  A lease without a
     parseable ``expires_at`` is *not* expired (it is reported as held), so a
     malformed record can never silently free an exclusive resource.
     """
     expires = _parse_utc(str(lease.get("expires_at", "")))
     if expires is None or expires > datetime.now(timezone.utc):
         return False
+    if not persist:
+        return True
     lease["state"] = "expired"
     lease["expired_at"] = _utc_now()
     controlstore.atomic_write_text(lease_path, json.dumps(lease, indent=2) + "\n")
@@ -786,11 +791,14 @@ def _is_resource_lease_busy(
     project_root: Path,
     resource_class: str,
     exclude_wo_id: str | None = None,
+    *,
+    persist_expiry: bool = False,
 ) -> tuple[bool, dict[str, Any] | None]:
     """Return (is_busy, existing_lease) for a resource_class.
 
-    Held leases past ``expires_at`` are expired (and logged) here, so a
-    crashed subagent can no longer block an exclusive resource forever.
+    Held leases past ``expires_at`` are treated as non-busy so a crashed
+    subagent cannot block an exclusive resource forever; disk expiration is
+    persisted only when *persist_expiry* is True (under ``_lease_lock``).
     """
     if not resource_class or resource_class == "standard":
         return False, None
@@ -810,7 +818,9 @@ def _is_resource_lease_busy(
     if isinstance(existing_lease, dict) and existing_lease.get("state") in ("held", "active"):
         holder_wo = existing_lease.get("work_order_id") or existing_lease.get("holder_wo_id")
         if holder_wo and holder_wo != exclude_wo_id:
-            if _expire_lease_if_stale(project_root, lease_candidate, existing_lease):
+            if _expire_lease_if_stale(
+                project_root, lease_candidate, existing_lease, persist=persist_expiry
+            ):
                 return False, None
             return True, existing_lease
     return False, None
@@ -830,7 +840,9 @@ def _acquire_resource_lease(
 
     lease_path = controlstore.record_path(project_root, "lease", resource_class)
     with _lease_lock(project_root, resource_class):
-        busy, existing = _is_resource_lease_busy(project_root, resource_class, exclude_wo_id=wo_id)
+        busy, existing = _is_resource_lease_busy(
+            project_root, resource_class, exclude_wo_id=wo_id, persist_expiry=True
+        )
         if busy:
             return False, lease_path, existing
 
@@ -893,34 +905,46 @@ def _iter_active_wo_leases(
 def _renew_resource_leases_for_wo(project_root: Path, wo_id: str) -> list[dict[str, Any]]:
     """Extend every held lease owned by *wo_id* by one TTL from now."""
     renewed: list[dict[str, Any]] = []
-    for lease_file, lease, _rc, lock_key in _iter_active_wo_leases(project_root, wo_id):
-        try:
-            ttl = int(lease.get("ttl_minutes") or _lease_ttl_minutes())
-            if ttl < 1:
-                ttl = _lease_ttl_minutes()
-        except (TypeError, ValueError):
-            ttl = _lease_ttl_minutes()
+    for lease_file, _snapshot, _rc, lock_key in _iter_active_wo_leases(project_root, wo_id):
         with _lease_lock(project_root, lock_key):
-            lease["expires_at"] = (
+            try:
+                current = json.loads(lease_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if (
+                not isinstance(current, dict)
+                or current.get("state") not in ("held", "active")
+                or (current.get("work_order_id") or current.get("holder_wo_id")) != wo_id
+            ):
+                continue
+            try:
+                ttl = int(current.get("ttl_minutes") or _lease_ttl_minutes())
+                if ttl < 1:
+                    ttl = _lease_ttl_minutes()
+            except (TypeError, ValueError):
+                ttl = _lease_ttl_minutes()
+            current["expires_at"] = (
                 datetime.now(timezone.utc) + timedelta(minutes=ttl)
             ).strftime("%Y-%m-%dT%H:%M:%SZ")
-            lease["extensions"] = int(lease.get("extensions", 0)) + 1
-            controlstore.atomic_write_text(lease_file, json.dumps(lease, indent=2) + "\n")
-        subject = str(lease.get("resource") or lease_file.stem)
+            current["extensions"] = int(current.get("extensions", 0)) + 1
+            controlstore.atomic_write_text(lease_file, json.dumps(current, indent=2) + "\n")
+            subject = str(current.get("resource") or lease_file.stem)
+            expires_at = current["expires_at"]
+            extensions = current["extensions"]
         controlstore.append_event(
             project_root,
             {
                 "type": "lease.renewed",
                 "subject_id": subject,
                 "actor": wo_id,
-                "detail": {"expires_at": lease["expires_at"], "extensions": lease["extensions"]},
+                "detail": {"expires_at": expires_at, "extensions": extensions},
             },
         )
         renewed.append(
             {
-                "resource": lease.get("resource") or lease_file.stem,
-                "expires_at": lease["expires_at"],
-                "extensions": lease["extensions"],
+                "resource": subject,
+                "expires_at": expires_at,
+                "extensions": extensions,
             }
         )
     return renewed
@@ -929,11 +953,22 @@ def _renew_resource_leases_for_wo(project_root: Path, wo_id: str) -> list[dict[s
 def _release_resource_leases_for_wo(project_root: Path, wo_id: str) -> list[str]:
     """Release any active resource leases held by *wo_id*."""
     released: list[str] = []
-    for lease_file, lease, rc, lock_key in _iter_active_wo_leases(project_root, wo_id):
+    for lease_file, _snapshot, _rc, lock_key in _iter_active_wo_leases(project_root, wo_id):
         with _lease_lock(project_root, lock_key):
-            lease["state"] = "released"
-            lease["released_at"] = _utc_now()
-            controlstore.atomic_write_text(lease_file, json.dumps(lease, indent=2) + "\n")
+            try:
+                current = json.loads(lease_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if (
+                not isinstance(current, dict)
+                or current.get("state") not in ("held", "active")
+                or (current.get("work_order_id") or current.get("holder_wo_id")) != wo_id
+            ):
+                continue
+            current["state"] = "released"
+            current["released_at"] = _utc_now()
+            controlstore.atomic_write_text(lease_file, json.dumps(current, indent=2) + "\n")
+            rc = str(current.get("resource") or current.get("resource_class") or lease_file.stem)
         released.append(rc)
         controlstore.append_event(
             project_root,
@@ -1566,8 +1601,9 @@ def pkde_manage_cohort(
         parsed_wo_ids = [str(x).strip() for x in work_order_ids if str(x).strip()]
 
     parsed_bindings: dict[str, str] = {}
+    raw_bindings_map: dict[Any, Any] | None = None
     if isinstance(subagent_bindings, dict):
-        parsed_bindings = {str(k).strip(): str(v).strip() for k, v in subagent_bindings.items()}
+        raw_bindings_map = subagent_bindings
     elif isinstance(subagent_bindings, str) and subagent_bindings.strip():
         raw_b = subagent_bindings.strip()
         if raw_b.startswith("{"):
@@ -1585,9 +1621,18 @@ def pkde_manage_cohort(
                     "status": "INVALID_BINDINGS",
                     "error": "subagent_bindings JSON must be an object {\"WO-NNN\": \"<conversation_id>\"}",
                 }
-            parsed_bindings = {str(k).strip(): str(v).strip() for k, v in loaded_b.items()}
+            raw_bindings_map = loaded_b
         elif len(parsed_wo_ids) == 1:
             parsed_bindings = {parsed_wo_ids[0]: raw_b}
+    if raw_bindings_map is not None:
+        for k, v in raw_bindings_map.items():
+            if not isinstance(k, str) or not isinstance(v, str) or not k.strip() or not v.strip():
+                return {
+                    "ok": False,
+                    "status": "INVALID_BINDINGS",
+                    "error": "subagent_bindings keys and values must be non-empty strings",
+                }
+            parsed_bindings[k.strip()] = v.strip()
     if work_order_id and subagent_id:
         parsed_bindings[str(work_order_id).strip()] = str(subagent_id).strip()
     elif len(parsed_wo_ids) == 1 and subagent_id:

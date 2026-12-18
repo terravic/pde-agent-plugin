@@ -565,7 +565,15 @@ _HELP_MARKERS = {
     "prox": "Commands:",
 }
 
-_BINARY_HELP_CACHE: dict[str, tuple[int, str, str, str | None]] = {}
+_BINARY_HELP_CACHE: dict[tuple[str, int], tuple[int, str, str, str | None]] = {}
+
+
+def _binary_cache_key(path: str) -> tuple[str, int]:
+    try:
+        mtime_ns = Path(path).stat().st_mtime_ns
+    except OSError:
+        mtime_ns = -1
+    return (path, mtime_ns)
 
 
 def _resolve_hypex_schema_dir(binary_path: str) -> tuple[Path | None, str | None]:
@@ -595,8 +603,9 @@ def _resolve_hypex_schema_dir(binary_path: str) -> tuple[Path | None, str | None
 
 
 def _probe_binary_help(path: str) -> tuple[int, str, str, str | None]:
-    """Run ``<path> --help`` at most once per invocation and return (rc, stdout, stderr, exc_msg)."""
-    cached = _BINARY_HELP_CACHE.get(path)
+    """Run ``<path> --help`` at most once per (path, mtime_ns) and return (rc, stdout, stderr, exc_msg)."""
+    key = _binary_cache_key(path)
+    cached = _BINARY_HELP_CACHE.get(key)
     if cached is not None:
         return cached
     try:
@@ -606,6 +615,7 @@ def _probe_binary_help(path: str) -> tuple[int, str, str, str | None]:
             capture_output=True,
             text=True,
             encoding="utf-8",
+            errors="replace",
             timeout=3,
         )
         entry = (result.returncode, result.stdout or "", result.stderr or "", None)
@@ -613,7 +623,7 @@ def _probe_binary_help(path: str) -> tuple[int, str, str, str | None]:
         entry = (-1, "", "", "timeout")
     except OSError as exc:
         entry = (-2, "", "", f"oserror:{exc}")
-    _BINARY_HELP_CACHE[path] = entry
+    _BINARY_HELP_CACHE[key] = entry
     return entry
 
 
@@ -716,7 +726,7 @@ def _check_binaries(report: Report) -> None:
     for binary in _PROVISIONED_BINARIES:
         if binary in _CAPABILITY_VALIDATED:
             p = shutil.which(binary)
-            if p and p not in _BINARY_HELP_CACHE:
+            if p and _binary_cache_key(p) not in _BINARY_HELP_CACHE:
                 paths_to_probe.append(p)
     if len(paths_to_probe) > 1:
         with ThreadPoolExecutor(max_workers=len(paths_to_probe)) as pool:
@@ -907,6 +917,7 @@ def _check_thresholds(report: Report) -> None:
 def _check_pacing(report: Report) -> None:
     """Report which HTTP pacing tier is active without creating CWD directories."""
     pace_dir, pace_tier, pace_err = http.resolve_pace_state(create=False)
+    shared_required = http.is_shared_pacing_required()
 
     if pace_tier == "shared":
         report.add(
@@ -918,9 +929,21 @@ def _check_pacing(report: Report) -> None:
     elif pace_tier == "invalid":
         report.add(
             "HTTP pacing",
-            WARN,
+            FAIL if shared_required else WARN,
             f"invalid PKDE_PACE_DIR ({pace_dir}): {pace_err or 'not a writable directory'}",
             "set PKDE_PACE_DIR to a writable directory or unset it",
+            kind=CAPABILITY,
+        )
+    elif shared_required:
+        detail = f"PKDE_PACE_REQUIRE_SHARED is set but resolved tier is {pace_tier} ({pace_dir})"
+        if pace_err:
+            detail = f"{detail}; {pace_err}"
+        report.add(
+            "HTTP pacing",
+            FAIL,
+            detail,
+            "set PKDE_PACE_DIR to a writable shared directory on a flock-capable host "
+            "or unset PKDE_PACE_REQUIRE_SHARED",
             kind=CAPABILITY,
         )
     elif pace_tier == "local":
@@ -1250,7 +1273,11 @@ def _check_external_scientific_apis(
     return False
 
 
-def _check_known_faults(report: Report) -> None:
+def _check_known_faults(
+    report: Report,
+    *,
+    _adc_cache: list[tuple[str, Any, Any]] | None = None,
+) -> None:
     """Standing advisories the agent must know before planning work.
 
     Each carries a RETIRES WHEN test, because a standing fault that
@@ -1270,14 +1297,10 @@ def _check_known_faults(report: Report) -> None:
     key_here = bool(os.environ.get("ALPHAGENOME_API_KEY"))
     adc_here = False
     if not key_here:
-        try:
-            cloud_auth = importlib.import_module("cloud_auth")  # lazy import
-
-            cloud_auth.default()
+        status, _val, _proj = _probe_cloud_adc(_adc_cache)
+        if status == "ok":
             adc_here = True
             key_here = True
-        except Exception:
-            pass
 
     who = (
         "you can run this here -- ALPHAGENOME_API_KEY resolves in this shell"
@@ -1747,7 +1770,7 @@ def doctor(state: AppState, as_json: bool, strict: bool) -> None:
     )
     _check_hypothesis_strategies(report)
     _check_phase_two_contract(report)
-    _check_known_faults(report)
+    _check_known_faults(report, _adc_cache=adc_cache)
 
     # --strict: promote HOUSEKEEPING warnings to FAIL so provenance issues
     # are blocking in CI/audit contexts.

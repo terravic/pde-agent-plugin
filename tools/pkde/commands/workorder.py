@@ -117,7 +117,13 @@ def _load_yaml(path: Path) -> dict[str, Any]:
             f"YAML input file not found: {path}",
             remedy="provide a valid path to a work-order YAML file",
         )
-    raw_text = path.read_text(encoding="utf-8")
+    try:
+        raw_text = path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise SchemaError(
+            f"could not read YAML input {path}",
+            detail=str(exc),
+        ) from exc
     if yaml is not None:
         try:
             data = yaml.safe_load(raw_text)

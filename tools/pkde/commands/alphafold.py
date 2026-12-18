@@ -1108,7 +1108,9 @@ def predict(
             "then re-run `pkde doctor`",
         ) from e
 
-    payload = provenance.read_json(Path(input_file), "AF3 input")
+    payload = provenance.read_json(
+        resolve_artifact(state, input_file, "AF3 input"), "AF3 input"
+    )
     if isinstance(payload, dict) and "instances" in payload:
         instances = payload["instances"]
         if not isinstance(instances, list) or len(instances) != 1:
@@ -1124,23 +1126,29 @@ def predict(
     job = payload["name"]
     stem = f"AF3-{job}"
 
-    if not AF3_PROJECT:
+    af3_project = os.environ.get("PKDE_AF3_PROJECT", AF3_PROJECT).strip()
+    af3_region = os.environ.get("PKDE_AF3_REGION", AF3_REGION).strip() or "us-central1"
+    af3_display_name = (
+        os.environ.get("PKDE_AF3_ENDPOINT_NAME", AF3_DISPLAY_NAME).strip()
+        or "AlphaFold 3 Dedicated Endpoint"
+    )
+    if not af3_project:
         raise UsageError(
             "PKDE_AF3_PROJECT is not configured; cannot target AlphaFold 3 endpoint",
             remedy="set PKDE_AF3_PROJECT to your cloud project ID before running `pkde alphafold predict`",
         )
 
-    aiplatform.init(project=AF3_PROJECT, location=AF3_REGION)
-    matches = aiplatform.Endpoint.list(filter=f'display_name="{AF3_DISPLAY_NAME}"')
+    aiplatform.init(project=af3_project, location=af3_region)
+    matches = aiplatform.Endpoint.list(filter=f'display_name="{af3_display_name}"')
     if not matches:
         raise EndpointUnavailable(
-            f"no dedicated endpoint named {AF3_DISPLAY_NAME!r} in "
-            f"{AF3_PROJECT}/{AF3_REGION}",
+            f"no dedicated endpoint named {af3_display_name!r} in "
+            f"{af3_project}/{af3_region}",
             remedy="confirm the endpoint is deployed, or set PKDE_AF3_ENDPOINT_NAME",
         )
     if len(matches) > 1:
         raise EndpointError(
-            f"multiple endpoints match {AF3_DISPLAY_NAME!r}",
+            f"multiple endpoints match {af3_display_name!r}",
             detail=", ".join(e.resource_name for e in matches),
         )
     endpoint = matches[0]

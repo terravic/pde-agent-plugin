@@ -1816,6 +1816,7 @@ def export_cmd(state: AppState, output: str | None, site_dir: str) -> None:
         )
 
     site_resolved = site_path.resolve()
+    out_resolved = out_path.resolve()
     with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as zf:
         for root_dir, dirs, files in os.walk(site_path, followlinks=False):
             # Skip hidden dirs and symlinks (prevent escaping site_path)
@@ -1834,11 +1835,12 @@ def export_cmd(state: AppState, output: str | None, site_dir: str) -> None:
                 if full.is_symlink():
                     continue
                 try:
-                    if not full.resolve().is_relative_to(site_resolved):
+                    full_resolved = full.resolve()
+                    if full_resolved == out_resolved or not full_resolved.is_relative_to(site_resolved):
                         continue
                 except (OSError, RuntimeError):
                     continue
-                arcname = full.relative_to(site_path)
+                arcname = full.relative_to(site_path).as_posix()
                 zf.write(full, arcname)
 
     click.echo(f"Site exported to {out_path} ({out_path.stat().st_size} bytes)")

@@ -294,6 +294,8 @@ def compute_cmd(
             cmd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
             timeout=3600,
         )
@@ -450,6 +452,8 @@ def _run_alignment(
         cmd,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
         timeout=3600,
     )

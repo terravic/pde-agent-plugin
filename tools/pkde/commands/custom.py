@@ -180,7 +180,14 @@ def _load_structured_input(path: Path, id_col: str | None = None) -> dict[str, A
     suffix = path.suffix.lower()
     if suffix in (".csv", ".tsv"):
         delimiter = "\t" if suffix == ".tsv" else ","
-        raw_text = path.read_text(encoding="utf-8")
+        try:
+            raw_text = path.read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise ArtifactError(
+                f"could not read tabular input {path}",
+                detail=str(exc),
+                remedy="ensure the CSV/TSV file is valid UTF-8 and readable",
+            ) from exc
         reader = csv.DictReader(raw_text.splitlines(), delimiter=delimiter)
         if not reader.fieldnames:
             raise ArtifactError(
@@ -507,6 +514,12 @@ def run_cmd(
     attaches the mandatory relay `custom.external_algorithm_caveat`.
     """
     emit = emitter(as_json, quiet)
+    if timeout < 1:
+        raise UsageError(
+            f"--timeout must be a positive integer (got {timeout})",
+            remedy="pass --timeout >= 1 (seconds)",
+        )
+
     project = state.project()
     norm_class = _validate_artifact_class(artifact_class)
     slug = _slugify(slug_name)
@@ -526,19 +539,26 @@ def run_cmd(
     try:
         has_input_ph = "{input}" in cmd_template
         has_output_ph = "{output}" in cmd_template
-        if has_input_ph or has_output_ph:
-            formatted = cmd_template.replace(
-                "{input}", shlex.quote(str(input_resolved))
-            ).replace("{output}", shlex.quote(str(tmp_output_path)))
-            argv = shlex.split(formatted)
-        else:
-            argv = [
-                *shlex.split(cmd_template),
-                "--input",
-                str(input_resolved),
-                "--output",
-                str(tmp_output_path),
-            ]
+        try:
+            if has_input_ph or has_output_ph:
+                formatted = cmd_template.replace(
+                    "{input}", shlex.quote(str(input_resolved))
+                ).replace("{output}", shlex.quote(str(tmp_output_path)))
+                argv = shlex.split(formatted)
+            else:
+                argv = [
+                    *shlex.split(cmd_template),
+                    "--input",
+                    str(input_resolved),
+                    "--output",
+                    str(tmp_output_path),
+                ]
+        except ValueError as exc:
+            raise UsageError(
+                "malformed --cmd shell quoting",
+                detail=str(exc),
+                remedy="ensure quotes in --cmd are balanced",
+            ) from exc
 
         if not argv:
             raise UsageError("empty --cmd provided")
@@ -552,6 +572,8 @@ def run_cmd(
                 argv,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=timeout,
                 check=False,
             )

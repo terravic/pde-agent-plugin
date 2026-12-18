@@ -674,7 +674,7 @@ def _collect_all_artifacts(
             continue
         if not isinstance(rec, dict):
             continue
-        rel_file = str(json_file.relative_to(project_root))
+        rel_file = json_file.relative_to(project_root).as_posix()
         relays = rec.get("mandatory_relays", [])
         if isinstance(relays, list):
             for r in relays:
@@ -710,7 +710,7 @@ def _collect_all_artifacts(
         if _is_sidecar(child.name) or _is_analysis(child.name, child):
             continue
 
-        rel_path = str(child.relative_to(project_root))
+        rel_path = child.relative_to(project_root).as_posix()
         parts = Path(rel_path).parts
         art_class = parts[1] if len(parts) >= 3 else "raw"
 
@@ -777,7 +777,7 @@ def _collect_all_artifacts(
     by_rel = {a["rel_path"]: a for a in artifacts}
     for a in artifacts:
         rpath = a["rel_path"]
-        parent_str = str(Path(rpath).parent)
+        parent_str = Path(rpath).parent.as_posix()
         fname = a["name"]
         if fname.endswith(".poses.pdbqt"):
             stem = fname[: -len(".poses.pdbqt")]
@@ -824,7 +824,7 @@ def _collect_all_findings(
             continue
         deliverables = normalize_deliverables(deliverables_raw)
         for rel_path in deliverables.get("layer_1", []) or []:
-            path_to_wo[str(rel_path)] = wo
+            path_to_wo[Path(str(rel_path)).as_posix()] = wo
 
     findings_dir = project_root / "findings"
     root_resolved = project_root.resolve()
@@ -836,7 +836,7 @@ def _collect_all_findings(
                 continue
             if not md_file.resolve().is_relative_to(root_resolved):
                 continue
-            rel = str(md_file.relative_to(project_root))
+            rel = md_file.relative_to(project_root).as_posix()
             if rel not in candidate_paths:
                 candidate_paths.append(rel)
 
@@ -912,7 +912,7 @@ def _collect_retrospectives(project_root: Path) -> list[dict[str, Any]]:
             continue
         if not md_file.resolve().is_relative_to(root_resolved):
             continue
-        rel_path = str(md_file.relative_to(project_root))
+        rel_path = md_file.relative_to(project_root).as_posix()
         raw_md = md_file.read_text(encoding="utf-8", errors="replace")
         title = _extract_title(raw_md, md_file.stem)
         html_out, _, _ = _render_markdown_with_annotations(raw_md, project_root, rel_path)
@@ -941,6 +941,8 @@ def _detect_host_system_theme() -> dict[str, str]:
                 ["defaults", "read", "-g", "AppleInterfaceStyle"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=0.5,
                 check=False,
             )
@@ -977,6 +979,8 @@ def _detect_host_system_theme() -> dict[str, str]:
                     ["gsettings", "get", "org.gnome.desktop.interface", key_name],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=0.5,
                     check=False,
                 )
@@ -1066,7 +1070,7 @@ def _collect_environment_readiness(project_root: Path) -> dict[str, Any]:
         )
 
     rel_root = (
-        str(project_root.relative_to(_repo_root()))
+        project_root.relative_to(_repo_root()).as_posix()
         if project_root.is_relative_to(_repo_root())
         else project_root.name
     )
@@ -1428,7 +1432,7 @@ def _build_agent_forest_and_messages(
                 "alert_policy": wo.get("alert_policy", {}),
                 "context_snapshot": ctx_snap,
                 "failure_class": latest_run.get("failure_class"),
-                "failure_detail": latest_run.get("detail"),
+                "failure_detail": latest_run.get("failure_detail") or latest_run.get("detail"),
                 "validation": val_record,
                 "deliverables": deliv_list,
                 "created_at": wo.get("created_at"),
@@ -2068,7 +2072,7 @@ def collect_dashboard_bundle(project_root: Path | str) -> dict[str, Any]:
             if not _is_confined_file(root, md_file):
                 continue
             raw_md = md_file.read_text(encoding="utf-8", errors="replace")
-            rel_p = str(md_file.relative_to(root))
+            rel_p = md_file.relative_to(root).as_posix()
             title = _extract_title(raw_md, md_file.stem)
             html_out, _, _ = _render_markdown_with_annotations(raw_md, root, rel_p)
             gates.append(
@@ -2157,7 +2161,7 @@ def collect_dashboard_bundle(project_root: Path | str) -> dict[str, Any]:
             "modality": program_cfg.get("modality", ""),
             "stage": str(active_stage),
             "project_root": (
-                str(root.relative_to(_repo_root()))
+                root.relative_to(_repo_root()).as_posix()
                 if root.is_relative_to(_repo_root())
                 else root.name
             ),
@@ -2382,18 +2386,17 @@ def record_active_project(project_root: Path | str) -> None:
         repo = _repo_root()
         if root == repo or not root.is_relative_to(repo) or not (root / ".pkde").is_dir():
             return
-        rel_root = str(root.relative_to(repo))
+        rel_root = root.relative_to(repo).as_posix()
         ptr = _active_project_pointer_path()
-        ptr.parent.mkdir(parents=True, exist_ok=True)
-        ptr.write_text(
+        controlstore.atomic_write_text(
+            ptr,
             json.dumps(
                 {"project_root": rel_root, "updated_at": _utc_now()},
                 indent=2,
             )
             + "\n",
-            encoding="utf-8",
         )
-    except OSError:
+    except Exception:
         pass
 
 
@@ -2548,7 +2551,7 @@ def read_active_project_pointer(
 ) -> Path | None:
     """Read and confine `.pkde-workspace/active-project.json` inside *repo_root*."""
     ptr = pointer_path if pointer_path is not None else repo_root / ".pkde-workspace" / "active-project.json"
-    if not ptr.is_file():
+    if not ptr.is_file() or not is_safe_to_open(ptr):
         return None
     try:
         data = json.loads(ptr.read_text(encoding="utf-8"))
@@ -2590,7 +2593,8 @@ def resolve_live_project_root(initial_root: Path) -> Path:
 def _hash_tree_entries(root_dir: Path, base_prefix: str, digest: Any) -> None:
     """Stream sorted file relative path, mtime_ns, and size into *digest* via os.scandir."""
     try:
-        entries = sorted(os.scandir(root_dir), key=lambda e: e.name)
+        with os.scandir(root_dir) as it:
+            entries = sorted(it, key=lambda e: e.name)
     except OSError:
         return
     for entry in entries:
@@ -2914,9 +2918,8 @@ def ensure_dashboard_server(
     }
     for sp in _server_state_paths(root):
         try:
-            sp.parent.mkdir(parents=True, exist_ok=True)
-            sp.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
-        except OSError:
+            controlstore.atomic_write_text(sp, json.dumps(meta, indent=2) + "\n")
+        except Exception:
             pass
 
     return {"ok": listening, "reused": False, **meta}
@@ -3006,12 +3009,13 @@ def bootstrap_prompt_session(
     modality: str | None = None,
     stage: str | int | None = None,
     host: str | None = None,
-    port: int = 8765,
+    port: int | None = None,
     fresh: bool = False,
     start_server: bool = True,
 ) -> dict[str, Any]:
     """Initialize `.pkde/program.yaml` from the user prompt, build `dashboard.html`, and start the live server."""
     resolved_host = (host or _default_dashboard_host()).strip() or "127.0.0.1"
+    resolved_port = _resolve_dashboard_port(port)
     root = Path(project_root).expanduser().resolve()
     if fresh and root.is_dir():
         if root == _repo_root().resolve():
@@ -3078,8 +3082,7 @@ def bootstrap_prompt_session(
         "stage": stage_str,
         "updated_at": _utc_now(),
     }
-    prog_path.parent.mkdir(parents=True, exist_ok=True)
-    prog_path.write_text(_safe_yaml_dump(prog_data), encoding="utf-8")
+    controlstore.atomic_write_text(prog_path, _safe_yaml_dump(prog_data))
 
     controlstore.append_event(
         root,
@@ -3103,9 +3106,9 @@ def bootstrap_prompt_session(
     record_active_project(root)
     dash_path, bundle = build_dashboard_html(root, standalone_mode=True)
     server_info = (
-        ensure_dashboard_server(root, host=resolved_host, port=port)
+        ensure_dashboard_server(root, host=resolved_host, port=resolved_port)
         if start_server
-        else get_dashboard_server_status(root, host=resolved_host, port=port)
+        else get_dashboard_server_status(root, host=resolved_host, port=resolved_port)
     )
 
     return {
@@ -3115,8 +3118,8 @@ def bootstrap_prompt_session(
         "dashboard_html": str(dash_path),
         "program": bundle["program"],
         "server": server_info,
-        "url": server_info.get("url", f"http://{resolved_host}:{port}"),
-        "local_url": server_info.get("local_url", f"http://127.0.0.1:{port}"),
+        "url": server_info.get("url", f"http://{resolved_host}:{resolved_port}"),
+        "local_url": server_info.get("local_url", f"http://127.0.0.1:{resolved_port}"),
     }
 
 
@@ -3207,10 +3210,9 @@ def _resolve_dashboard_root(state: AppState) -> Path:
 )
 @click.option(
     "--port",
-    default=8765,
+    default=None,
     type=int,
-    show_default=True,
-    help="Port to serve the live dashboard on.",
+    help="Port to serve the live dashboard on (default: 8765 or $PKDE_DASHBOARD_PORT).",
 )
 @click.option(
     "--fresh",
@@ -3229,7 +3231,7 @@ def start_cmd(
     modality: str | None,
     stage: str | None,
     host: str | None,
-    port: int,
+    port: int | None,
     fresh: bool,
     as_json: bool,
     quiet: bool,
@@ -3351,13 +3353,12 @@ def message_cmd(
 )
 @click.option(
     "--port",
-    default=8765,
+    default=None,
     type=int,
-    show_default=True,
-    help="Port to serve the live dashboard on.",
+    help="Port to serve the live dashboard on (default: 8765 or $PKDE_DASHBOARD_PORT).",
 )
 @pass_state
-def serve_cmd(state: AppState, host: str | None, port: int) -> None:
+def serve_cmd(state: AppState, host: str | None, port: int | None) -> None:
     """Start the live PkDE Interactive Dashboard HTTP/SSE server."""
     resolved_host = (host or _default_dashboard_host()).strip() or "127.0.0.1"
     resolved_port = _resolve_dashboard_port(port)

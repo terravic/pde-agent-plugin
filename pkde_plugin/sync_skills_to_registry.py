@@ -64,6 +64,11 @@ DEFAULT_CLI_TIMEOUT = 120
 REGISTRY_CLI_BIN = os.environ.get("AGENT_REGISTRY_CLI", "agent-registry-cli")
 
 
+def _registry_cli_bin() -> str:
+    """Resolve the Agent Registry CLI executable dynamically from the environment."""
+    return os.environ.get("AGENT_REGISTRY_CLI", REGISTRY_CLI_BIN).strip() or "agent-registry-cli"
+
+
 def _fallback_parse_yaml_mapping(raw_yaml: str) -> dict[str, Any]:
     """Minimal line-based YAML mapping fallback used only when PyYAML is absent."""
     result: dict[str, Any] = {}
@@ -309,6 +314,8 @@ def _batch_git_last_commit_times(
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait()
+                if proc.stdout is not None:
+                    proc.stdout.close()
 
     for sd in skill_dirs:
         if sd not in results:
@@ -449,7 +456,7 @@ class AgentRegistryClient:
     def list_existing_skills(self) -> dict[str, dict[str, Any]]:
         """Lists existing skills and returns mapping of skill_id to skill dictionary."""
         cmd = [
-            REGISTRY_CLI_BIN,
+            _registry_cli_bin(),
             "skills",
             "list",
             f"--location={self.location}",
@@ -487,7 +494,7 @@ class AgentRegistryClient:
     def get_latest_revision(self, target_skill: str) -> str | None:
         """Retrieves the full resource name of the latest revision for a skill."""
         cmd = [
-            REGISTRY_CLI_BIN,
+            _registry_cli_bin(),
             "skills",
             "revisions",
             "list",
@@ -555,7 +562,7 @@ class AgentRegistryClient:
         """Creates a new revision with the zip payload for a skill and returns its resource name."""
         rev_id = f"rev-{int(time.time())}-{os.urandom(2).hex()}"
         rev_cmd = [
-            REGISTRY_CLI_BIN,
+            _registry_cli_bin(),
             "skills",
             "revisions",
             "create",
@@ -583,7 +590,7 @@ class AgentRegistryClient:
     ) -> None:
         """Updates a skill to set its default revision and target state to ACTIVE."""
         update_cmd = [
-            REGISTRY_CLI_BIN,
+            _registry_cli_bin(),
             "skills",
             "update",
             target_skill,
@@ -620,7 +627,7 @@ class AgentRegistryClient:
         if not matched_item:
             logger.info("Creating new skill '%s' in Agent Registry...", skill_id)
             create_cmd = [
-                REGISTRY_CLI_BIN,
+                _registry_cli_bin(),
                 "skills",
                 "create",
                 skill_id,

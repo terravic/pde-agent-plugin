@@ -270,6 +270,8 @@ def _access_token() -> tuple[str, str]:
             ["cloud-auth", "print-access-token"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=60,
         )
     except FileNotFoundError as e:
@@ -285,22 +287,27 @@ def _access_token() -> tuple[str, str]:
 
     token = result.stdout.strip()
     if result.returncode != 0 or not token:
+        ag_project = os.environ.get("PKDE_AG_PROJECT", AG_PROJECT).strip()
         raise CredentialError(
             "could not obtain a Cloud access token",
             detail=result.stderr.strip()[:500] or "cloud-auth produced no token",
             remedy="run `cloud-auth auth login` and confirm the active project has "
-            f"access to {AG_PROJECT}",
+            f"access to {ag_project or '<PKDE_AG_PROJECT>'}",
         )
     return token, "cloud-auth-cli"
 
 
 def _rawpredict_url() -> str:
+    ag_project = os.environ.get("PKDE_AG_PROJECT", AG_PROJECT).strip()
+    ag_region = os.environ.get("PKDE_AG_REGION", AG_REGION).strip() or "us-central1"
+    ag_endpoint_id = os.environ.get("PKDE_AG_ENDPOINT_ID", AG_ENDPOINT_ID).strip()
+    ag_endpoint_dns = os.environ.get("PKDE_AG_ENDPOINT_DNS", AG_ENDPOINT_DNS).strip()
     missing = [
         name
         for name, val in (
-            ("PKDE_AG_PROJECT", AG_PROJECT),
-            ("PKDE_AG_ENDPOINT_ID", AG_ENDPOINT_ID),
-            ("PKDE_AG_ENDPOINT_DNS", AG_ENDPOINT_DNS),
+            ("PKDE_AG_PROJECT", ag_project),
+            ("PKDE_AG_ENDPOINT_ID", ag_endpoint_id),
+            ("PKDE_AG_ENDPOINT_DNS", ag_endpoint_dns),
         )
         if not val
     ]
@@ -310,8 +317,8 @@ def _rawpredict_url() -> str:
             remedy="set PKDE_AG_PROJECT, PKDE_AG_ENDPOINT_ID, and PKDE_AG_ENDPOINT_DNS, or use --backend pip with ALPHAGENOME_API_KEY",
         )
     return (
-        f"https://{AG_ENDPOINT_DNS}/v1/projects/{AG_PROJECT}"
-        f"/locations/{AG_REGION}/endpoints/{AG_ENDPOINT_ID}:rawPredict"
+        f"https://{ag_endpoint_dns}/v1/projects/{ag_project}"
+        f"/locations/{ag_region}/endpoints/{ag_endpoint_id}:rawPredict"
     )
 
 

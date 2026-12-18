@@ -1593,7 +1593,11 @@ def read_json(path: Path, what: str = "artifact") -> Any:
             remedy="run the corresponding phase-1 subcommand first",
         )
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ArtifactError(
+            f"{what} could not be read as UTF-8 text: {path}", detail=str(exc)
+        ) from exc
     except json.JSONDecodeError as exc:
         raise ArtifactError(
             f"{what} is not valid JSON: {path}", detail=str(exc)

@@ -64,6 +64,11 @@ def is_offline() -> bool:
     return env_flag("PKDE_OFFLINE")
 
 
+def is_shared_pacing_required() -> bool:
+    """True when PKDE_PACE_REQUIRE_SHARED requires disk-backed shared pacing."""
+    return env_flag("PKDE_PACE_REQUIRE_SHARED")
+
+
 def _can_create_dir(path: Path) -> bool:
     """Return True if *path* is a writable dir or its nearest existing ancestor is."""
     if path.exists():
@@ -251,7 +256,7 @@ def _pace(url: str, qps: float) -> None:
     """
     if qps <= 0:
         return
-    shared_required = os.environ.get("PKDE_PACE_REQUIRE_SHARED", "").strip() == "1"
+    shared_required = is_shared_pacing_required()
     pace_dir, pace_tier, pace_err = resolve_pace_state(create=True)
     if pace_tier == "invalid":
         raise Refusal(
@@ -269,7 +274,7 @@ def _pace(url: str, qps: float) -> None:
             remedy="set PKDE_PACE_DIR to a writable shared directory on a "
             "flock-capable host or ensure .pkde/scratchpad is writable",
         )
-    host = urlparse(url).hostname or ""
+    host = (urlparse(url).hostname or "_unknown").lower()
     interval = 1.0 / qps
     if pace_tier == "memory":
         _pace_memory(host, interval)

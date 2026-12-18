@@ -71,8 +71,8 @@ def main() -> int:
     parser.add_argument(
         "--port",
         type=int,
-        default=8765,
-        help="Port to bind (default: 8765).",
+        default=None,
+        help="Port to bind (default: 8765 or $PKDE_DASHBOARD_PORT).",
     )
     parser.add_argument(
         "--no-serve",
@@ -82,8 +82,19 @@ def main() -> int:
     args = parser.parse_args()
     if args.stage is not None and not (0 <= args.stage <= 4):
         parser.error("--stage must be between 0 and 4")
+    if args.port is None:
+        raw_port = os.environ.get("PKDE_DASHBOARD_PORT", "").strip()
+        if raw_port:
+            try:
+                args.port = int(raw_port)
+            except ValueError:
+                parser.error(
+                    f"PKDE_DASHBOARD_PORT must be an integer between 1 and 65535 (got {raw_port!r})"
+                )
+        else:
+            args.port = 8765
     if not (1 <= args.port <= 65535):
-        parser.error("--port must be between 1 and 65535")
+        parser.error("--port / PKDE_DASHBOARD_PORT must be between 1 and 65535")
 
     res = pkde_bootstrap_session(
         prompt=args.prompt,

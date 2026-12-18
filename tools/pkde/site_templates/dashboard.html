@@ -4903,7 +4903,7 @@
         }
       }
 
-      const retrosSig = JSON.stringify(retros.map(r => [r.source_path, r.updated_at]));
+      const retrosSig = JSON.stringify(retros.map(r => [r.source_path, r.raw_markdown || '']));
       if (!isLiveUpdate || sigs.retros !== retrosSig) {
         sigs.retros = retrosSig;
         renderRetrosAndEnv();
@@ -4942,9 +4942,9 @@
         }
       }
 
-      const studioListSig = JSON.stringify(artifacts.map(a => [a.id, a.verdict, a.sha256]));
+      const studioListSig = JSON.stringify(artifacts.map(a => [a.id, a.verdict, a.size_bytes, a.meta && a.meta.completed, a.analysis && a.analysis.timestamp]));
       const activeArtObj = artifacts.find(a => a.id === selectedArtifactId) || artifacts[0];
-      const activeArtSig = activeArtObj ? `${activeArtObj.id}:${activeArtObj.sha256 || ''}:${activeArtObj.verdict || ''}` : 'none';
+      const activeArtSig = activeArtObj ? `${activeArtObj.id}:${activeArtObj.size_bytes || 0}:${(activeArtObj.meta && activeArtObj.meta.completed) || ''}:${(activeArtObj.analysis && activeArtObj.analysis.timestamp) || ''}:${activeArtObj.verdict || ''}` : 'none';
       if (!isLiveUpdate || sigs.studioList !== studioListSig || sigs.activeArt !== activeArtSig) {
         const prevArtCount = sigs.artCount || 0;
         const deltaArt = Math.max(0, artifacts.length - prevArtCount);
@@ -5066,6 +5066,7 @@
       });
 
       window.addEventListener('keydown', (e) => {
+        if (e.ctrlKey || e.metaKey || e.altKey) return;
         if (['INPUT', 'TEXTAREA', 'SELECT'].includes((e.target && e.target.tagName) || '')) return;
         if (e.key === 't' || e.key === 'T') toggleOrientation();
         if (e.key === 'f' || e.key === 'F') fitGraphToScreen();

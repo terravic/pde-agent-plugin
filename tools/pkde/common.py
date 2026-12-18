@@ -201,11 +201,20 @@ def _resolve_active_work_order_attribution(
             runs = controlstore.list_records(
                 project_root,
                 "run",
-                lambda r: r.get("work_order_id") == wo_id and r.get("state") == "in_progress",
+                lambda r: (
+                    r.get("work_order_id") == wo_id
+                    and r.get("state") in ("running", "starting")
+                ),
             )
             if runs:
-                latest_run = max(runs, key=lambda r: str(r.get("id", "")))
-                run_id = str(latest_run.get("id") or "") or None
+                latest_run = max(
+                    runs,
+                    key=lambda r: (
+                        str(r.get("created_at", "")),
+                        str(r.get("run_id") or r.get("id") or ""),
+                    ),
+                )
+                run_id = str(latest_run.get("run_id") or latest_run.get("id") or "") or None
         except Exception:
             run_id = None
 
